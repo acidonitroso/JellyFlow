@@ -3,10 +3,10 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 /**
- * Generates a crisp 512x512 PNG application icon (build/icon.png) for electron-builder
- * using pure Node.js (zero native image dependencies).
+ * Generates crisp 256x256 PNG (build/icon.png) and Windows ICO (build/icon.ico)
+ * application icons for electron-builder using pure Node.js (zero external dependencies).
  */
-const SIZE = 512;
+const SIZE = 256;
 const outDir = path.resolve(process.cwd(), 'build');
 fs.mkdirSync(outDir, { recursive: true });
 
@@ -60,10 +60,9 @@ function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
 }
 
 for (let y = 0; y < SIZE; y++) {
-  raw[y * (SIZE * 4 + 1)] = 0; // PNG filter type None
+  raw[y * (SIZE * 4 + 1)] = 0;
   for (let x = 0; x < SIZE; x++) {
-    // Transparent outside rounded app squircle
-    if (!insideRoundedRect(x, y, 24, 24, SIZE - 48, SIZE - 48, 108)) {
+    if (!insideRoundedRect(x, y, 12, 12, SIZE - 24, SIZE - 24, 54)) {
       const idx = y * (SIZE * 4 + 1) + 1 + x * 4;
       raw[idx] = 0;
       raw[idx + 1] = 0;
@@ -72,14 +71,12 @@ for (let y = 0; y < SIZE; y++) {
       continue;
     }
 
-    // Deep obsidian background with subtle cobalt glow
     const grad = y / SIZE;
     let r = Math.round(12 + grad * 8);
     let g = Math.round(13 + grad * 10);
     let b = Math.round(18 + grad * 16);
 
-    // Subtle crisp inner frame border
-    if (!insideRoundedRect(x, y, 30, 30, SIZE - 60, SIZE - 60, 102)) {
+    if (!insideRoundedRect(x, y, 15, 15, SIZE - 30, SIZE - 30, 51)) {
       r = 46;
       g = 52;
       b = 68;
@@ -87,12 +84,11 @@ for (let y = 0; y < SIZE; y++) {
 
     setPixel(x, y, r, g, b, 255);
 
-    // Cobalt play-reel circle center
     const dx = x - SIZE / 2;
     const dy = y - SIZE / 2;
     const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist <= 148) {
-      const t = dist / 148;
+    if (dist <= 74) {
+      const t = dist / 74;
       setPixel(
         x,
         y,
@@ -103,8 +99,7 @@ for (let y = 0; y < SIZE; y++) {
       );
     }
 
-    // Crisp white Play triangle slightly optically centered right
-    if (pointInTriangle(x, y, 214, 178, 214, 334, 342, 256)) {
+    if (pointInTriangle(x, y, 107, 89, 107, 167, 171, 128)) {
       setPixel(x, y, 248, 250, 252, 255);
     }
   }
@@ -133,8 +128,8 @@ function makeChunk(type, data) {
 const ihdr = Buffer.alloc(13);
 ihdr.writeUInt32BE(SIZE, 0);
 ihdr.writeUInt32BE(SIZE, 4);
-ihdr[8] = 8; // bit depth
-ihdr[9] = 6; // RGBA
+ihdr[8] = 8;
+ihdr[9] = 6;
 ihdr[10] = 0;
 ihdr[11] = 0;
 ihdr[12] = 0;
@@ -147,6 +142,24 @@ const png = Buffer.concat([
   makeChunk('IEND', Buffer.alloc(0)),
 ]);
 
-const outPath = path.join(outDir, 'icon.png');
-fs.writeFileSync(outPath, png);
-console.log(`Generated JellyFlow icon at ${outPath}`);
+const pngPath = path.join(outDir, 'icon.png');
+fs.writeFileSync(pngPath, png);
+
+// Standard Windows Vista+ 256x256 PNG-in-ICO container (6-byte ICONDIR + 16-byte ICONDIRENTRY + PNG)
+const icoHeader = Buffer.alloc(22);
+icoHeader.writeUInt16LE(0, 0); // reserved
+icoHeader.writeUInt16LE(1, 2); // type = ICO
+icoHeader.writeUInt16LE(1, 4); // count = 1 image
+icoHeader[6] = 0; // width: 0 means 256px
+icoHeader[7] = 0; // height: 0 means 256px
+icoHeader[8] = 0; // color palette count
+icoHeader[9] = 0; // reserved
+icoHeader.writeUInt16LE(1, 10); // color planes
+icoHeader.writeUInt16LE(32, 12); // bits per pixel
+icoHeader.writeUInt32LE(png.length, 14); // image size in bytes
+icoHeader.writeUInt32LE(22, 18); // offset to PNG payload
+
+const icoPath = path.join(outDir, 'icon.ico');
+fs.writeFileSync(icoPath, Buffer.concat([icoHeader, png]));
+
+console.log(`Generated JellyFlow icons: ${pngPath} & ${icoPath}`);

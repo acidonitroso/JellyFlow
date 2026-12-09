@@ -15,8 +15,8 @@ L'app desktop avvia un server HTTP locale (`127.0.0.1`) integrato e si collega d
 ## Compilazione `.exe` in locale su Windows
 
 ```bash
-npm install
-npm install --no-save electron@35 electron-builder@26
+npm install --legacy-peer-deps
+npm install --save-dev --legacy-peer-deps electron@35 electron-builder@26
 npm run electron:build:win
 ```
 
