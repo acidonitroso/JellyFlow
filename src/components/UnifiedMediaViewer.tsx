@@ -95,11 +95,17 @@ export function UnifiedMediaViewer({
   const topToolbarRef = useRef<HTMLDivElement | null>(null);
   const bottomDockRef = useRef<HTMLDivElement | null>(null);
   const playToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const scrubberRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const resumeTimeRef = useRef<number>(0);
   const bottomPeekTimerRef = useRef<number | null>(null);
+  const seekingUntilRef = useRef<number>(0);
+  const pendingSeekRef = useRef<{ target: number; ts: number } | null>(null);
+  const transcodeSeekTimerRef = useRef<number | null>(null);
+  const seekBadgeTimerRef = useRef<number | null>(null);
+  const seekVerifyTimerRef = useRef<number | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [muted, setMuted] = useState(false);
@@ -114,6 +120,11 @@ export function UnifiedMediaViewer({
     engine: ActiveEngine;
     reason: string;
   } | null>(null);
+  const [transcodeOffsetState, setTranscodeOffsetState] = useState<{
+    itemId: string;
+    offsetSec: number;
+  } | null>(null);
+  const [seekBadge, setSeekBadge] = useState<string | null>(null);
   const [audioOverrides, setAudioOverrides] = useState<Record<string, number>>({});
   const [videoError, setVideoError] = useState<string | null>(null);
   const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
@@ -163,6 +174,15 @@ export function UnifiedMediaViewer({
       if (bottomPeekTimerRef.current !== null) {
         window.clearTimeout(bottomPeekTimerRef.current);
       }
+      if (transcodeSeekTimerRef.current !== null) {
+        window.clearTimeout(transcodeSeekTimerRef.current);
+      }
+      if (seekBadgeTimerRef.current !== null) {
+        window.clearTimeout(seekBadgeTimerRef.current);
+      }
+      if (seekVerifyTimerRef.current !== null) {
+        window.clearTimeout(seekVerifyTimerRef.current);
+      }
     };
   }, []);
 
@@ -183,8 +203,8 @@ export function UnifiedMediaViewer({
       const distanceFromBottom = rect.bottom - e.clientY;
       const threshold = bottomDockVisible
         ? showFilmstrip
-          ? 168
-          : 96
+          ? 200
+          : 124
         : 92;
       const inZone = distanceFromBottom >= 0 && distanceFromBottom <= threshold;
       setIsPointerInBottomZone((prev) => (prev === inZone ? prev : inZone));
@@ -263,7 +283,15 @@ export function UnifiedMediaViewer({
     codecDecision.recommendedMode,
   ]);
 
-  // Build resolved stream URLs (dynamically respects selectedAudioIndex for Jellyfin)
+  const transcodeOffsetSec =
+    effectiveEngine === 'transcode' &&
+    transcodeOffsetState &&
+    item &&
+    transcodeOffsetState.itemId === item.id
+      ? transcodeOffsetState.offsetSec
+      : 0;
+
+  // Build resolved stream URLs (only applies StartTimeTicks offset when in progressive transcode mode)
   const resolvedStreamUrls = useMemo(() => {
     if (!item || !isVideo || isDemoVideo) return null;
     if (isJellyfinVideo && session) {
@@ -271,7 +299,8 @@ export function UnifiedMediaViewer({
         session,
         item.id,
         item.mediaSourceId,
-        activeAudioTrack?.index
+        activeAudioTrack?.index,
+        transcodeOffsetSec
       );
     }
     return {
@@ -279,7 +308,15 @@ export function UnifiedMediaViewer({
       hlsUrl: item.videoHlsUrl || '',
       transcodeUrl: item.videoTranscodeUrl || '',
     };
-  }, [item, isVideo, isDemoVideo, isJellyfinVideo, session, activeAudioTrack?.index]);
+  }, [
+    item,
+    isVideo,
+    isDemoVideo,
+    isJellyfinVideo,
+    session,
+    activeAudioTrack?.index,
+    transcodeOffsetSec,
+  ]);
 
   const activeStreamUrl = useMemo(() => {
     if (!resolvedStreamUrls) return undefined;
@@ -342,6 +379,18 @@ export function UnifiedMediaViewer({
   // Reset per-item states cleanly when switching item
   useEffect(() => {
     resumeTimeRef.current = 0;
+    pendingSeekRef.current = null;
+    seekingUntilRef.current = 0;
+    if (transcodeSeekTimerRef.current !== null) {
+      window.clearTimeout(transcodeSeekTimerRef.current);
+      transcodeSeekTimerRef.current = null;
+    }
+    if (seekVerifyTimerRef.current !== null) {
+      window.clearTimeout(seekVerifyTimerRef.current);
+      seekVerifyTimerRef.current = null;
+    }
+    setTranscodeOffsetState(null);
+    setSeekBadge(null);
     setCurrentTime(0);
     setDuration(item?.durationSec || 0);
     setVideoError(null);
@@ -359,6 +408,7 @@ export function UnifiedMediaViewer({
   // Reset runtime fallback whenever user manually picks a mode or audio track
   useEffect(() => {
     setFallbackState(null);
+    setTranscodeOffsetState(null);
     setVideoError(null);
   }, [preferredStreamMode, selectedAudioIndex]);
 
@@ -428,7 +478,11 @@ export function UnifiedMediaViewer({
       }
 
       if (effectiveEngine !== 'transcode' && resolvedStreamUrls?.transcodeUrl) {
-        resumeTimeRef.current = videoRef.current?.currentTime || 0;
+        const resumeSec = videoRef.current?.currentTime || 0;
+        resumeTimeRef.current = 0;
+        if (resumeSec > 1) {
+          setTranscodeOffsetState({ itemId: item.id, offsetSec: Math.floor(resumeSec) });
+        }
         setFallbackState({ itemId: item.id, engine: 'transcode', reason });
         setVideoError(null);
         return;
@@ -577,6 +631,143 @@ export function UnifiedMediaViewer({
     return () => window.cancelAnimationFrame(rafId);
   }, [item, isVideo, autoAdvance, isPlaying, zoom, showInfo, photoDurationSec, goNext]);
 
+  const showSeekBadge = useCallback((label: string) => {
+    setSeekBadge(label);
+    if (seekBadgeTimerRef.current !== null) {
+      window.clearTimeout(seekBadgeTimerRef.current);
+    }
+    seekBadgeTimerRef.current = window.setTimeout(() => {
+      setSeekBadge(null);
+      seekBadgeTimerRef.current = null;
+    }, 1100);
+  }, []);
+
+  const handleSeek = useCallback(
+    (rawNextSec: number, fromRemote = false) => {
+      if (!item) return;
+      const effectiveDur =
+        duration > 0
+          ? duration
+          : Number.isFinite(videoRef.current?.duration) &&
+            (videoRef.current?.duration || 0) > 0
+          ? videoRef.current!.duration
+          : item.durationSec || 0;
+      const maxTarget = effectiveDur > 1 ? effectiveDur - 0.5 : Math.max(0, effectiveDur);
+      const nextSec = Math.max(0, Math.min(maxTarget || rawNextSec, rawNextSec));
+
+      setCurrentTime(nextSec);
+      seekingUntilRef.current = Date.now() + 750;
+      if (fromRemote) {
+        showSeekBadge(
+          effectiveDur > 0
+            ? `${formatDuration(nextSec)} / ${formatDuration(effectiveDur)}`
+            : formatDuration(nextSec)
+        );
+      }
+
+      if (isDemoVideo) {
+        setDemoSeekRequest((prev) => ({ time: nextSec, seq: (prev?.seq || 0) + 1 }));
+        return;
+      }
+
+      // Progressive Jellyfin MP4 transcode cannot byte-range seek locally; use StartTimeTicks
+      if (isJellyfinVideo && effectiveEngine === 'transcode') {
+        const targetInt = Math.floor(nextSec);
+        if (transcodeSeekTimerRef.current !== null) {
+          window.clearTimeout(transcodeSeekTimerRef.current);
+        }
+        setIsBuffering(true);
+        transcodeSeekTimerRef.current = window.setTimeout(() => {
+          transcodeSeekTimerRef.current = null;
+          setTranscodeOffsetState({ itemId: item.id, offsetSec: targetInt });
+        }, fromRemote ? 320 : 120);
+        return;
+      }
+
+      const video = videoRef.current;
+      if (!video) return;
+
+      // If Direct Play container is not seekable on this TV/browser, transparently upgrade to seekable HLS
+      if (
+        isJellyfinVideo &&
+        effectiveEngine === 'direct' &&
+        nextSec >= 2 &&
+        resolvedStreamUrls?.hlsUrl
+      ) {
+        const seekableEnd =
+          video.seekable.length > 0
+            ? video.seekable.end(video.seekable.length - 1)
+            : 0;
+        if (seekableEnd < 1) {
+          resumeTimeRef.current = nextSec;
+          setFallbackState({
+            itemId: item.id,
+            engine: 'hls',
+            reason: 'Passaggio automatico a HLS per supportare lo scorrimento della barra video',
+          });
+          return;
+        }
+      }
+
+      try {
+        video.currentTime = nextSec;
+      } catch {
+        // Ignore transient invalid state while media initializes
+      }
+
+      // Verify Direct Play actually honored the seek; if server/WebView silently snapped back to 0:00, switch to HLS at nextSec
+      if (
+        isJellyfinVideo &&
+        effectiveEngine === 'direct' &&
+        nextSec >= 4 &&
+        resolvedStreamUrls?.hlsUrl
+      ) {
+        if (seekVerifyTimerRef.current !== null) {
+          window.clearTimeout(seekVerifyTimerRef.current);
+        }
+        const targetItemId = item.id;
+        seekVerifyTimerRef.current = window.setTimeout(() => {
+          seekVerifyTimerRef.current = null;
+          const v = videoRef.current;
+          if (!v) return;
+          if (v.currentTime < 1.5) {
+            resumeTimeRef.current = nextSec;
+            setFallbackState({
+              itemId: targetItemId,
+              engine: 'hls',
+              reason: 'Direct Play ha azzerato lo spostamento: passaggio automatico a HLS',
+            });
+          }
+        }, 550);
+      }
+    },
+    [
+      item,
+      duration,
+      isDemoVideo,
+      isJellyfinVideo,
+      effectiveEngine,
+      resolvedStreamUrls?.hlsUrl,
+      showSeekBadge,
+    ]
+  );
+
+  const stepSeekByDelta = useCallback(
+    (deltaSec: number) => {
+      const now = Date.now();
+      const baseTime =
+        pendingSeekRef.current && now - pendingSeekRef.current.ts < 1200
+          ? pendingSeekRef.current.target
+          : currentTime;
+      const effectiveDur = duration || item?.durationSec || 0;
+      const maxTarget = effectiveDur > 1 ? effectiveDur - 0.5 : Math.max(0, baseTime + deltaSec);
+      const target = Math.max(0, Math.min(maxTarget, baseTime + deltaSec));
+      pendingSeekRef.current = { target, ts: now };
+      handleSeek(target, true);
+    },
+    [currentTime, duration, item?.durationSec, handleSeek]
+  );
+
   // Keyboard & TV Remote shortcuts (Android TV + LG webOS)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -637,7 +828,7 @@ export function UnifiedMediaViewer({
         return;
       }
 
-      // TV D-Pad Down: reveal bottom controls & navigate inside bottom dock
+      // TV D-Pad Down: reveal bottom controls & navigate down inside bottom dock
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (inTopToolbar) {
@@ -647,7 +838,11 @@ export function UnifiedMediaViewer({
         peekBottomDock(6500);
         if (!inBottomDock) {
           window.setTimeout(() => {
-            playToggleBtnRef.current?.focus({ preventScroll: true });
+            if (isVideo && scrubberRef.current) {
+              scrubberRef.current.focus({ preventScroll: true });
+            } else {
+              playToggleBtnRef.current?.focus({ preventScroll: true });
+            }
           }, 40);
         } else if (bottomDockRef.current) {
           moveSpatialFocus('down', bottomDockRef.current);
@@ -675,10 +870,13 @@ export function UnifiedMediaViewer({
         return;
       }
 
-      // Left / Right: move inside focused TV bar OR switch to Previous / Next item on stage
+      // Left / Right: scrub video cleanly on range bar, navigate focused TV bar, or switch Previous / Next item
       if (e.key === 'ArrowRight') {
         if (inRangeSlider) {
+          e.preventDefault();
           peekBottomDock(6500);
+          const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
+          stepSeekByDelta(stepSec);
           return;
         }
         if (inBottomDock && bottomDockRef.current) {
@@ -696,7 +894,10 @@ export function UnifiedMediaViewer({
         goNext();
       } else if (e.key === 'ArrowLeft') {
         if (inRangeSlider) {
+          e.preventDefault();
           peekBottomDock(6500);
+          const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
+          stepSeekByDelta(-stepSec);
           return;
         }
         if (inBottomDock && bottomDockRef.current) {
@@ -712,8 +913,8 @@ export function UnifiedMediaViewer({
         }
         e.preventDefault();
         goPrev();
-      } else if (e.key === 'Enter' && !inBottomDock && !inTopToolbar) {
-        // TV Remote OK/Center button on stage toggles Play/Pause
+      } else if (e.key === 'Enter' && (inRangeSlider || (!inBottomDock && !inTopToolbar))) {
+        // TV Remote OK/Center button toggles Play/Pause on stage or on scrubber
         e.preventDefault();
         setIsPlaying((prev) => !prev);
         peekBottomDock(2400);
@@ -746,10 +947,13 @@ export function UnifiedMediaViewer({
     goNext,
     goPrev,
     item,
+    isVideo,
+    duration,
     onClose,
     onToggleFavorite,
     onToggleFilmstrip,
     peekBottomDock,
+    stepSeekByDelta,
     showInfo,
     showStreamMenu,
     isBottomPeeking,
@@ -782,15 +986,6 @@ export function UnifiedMediaViewer({
       setIsPlaying(false);
     }
   }, [autoAdvance, goNext, items.length]);
-
-  const handleSeek = (nextSec: number) => {
-    setCurrentTime(nextSec);
-    if (isDemoVideo) {
-      setDemoSeekRequest((prev) => ({ time: nextSec, seq: (prev?.seq || 0) + 1 }));
-    } else if (videoRef.current) {
-      videoRef.current.currentTime = nextSec;
-    }
-  };
 
   const cyclePlaybackRate = () => {
     const idx = SPEED_OPTIONS.indexOf(playbackRate);
@@ -1054,6 +1249,7 @@ export function UnifiedMediaViewer({
                 playbackRate={playbackRate}
                 seekRequest={demoSeekRequest}
                 onTimeUpdate={(t, dur) => {
+                  if (Date.now() < seekingUntilRef.current) return;
                   setCurrentTime(t);
                   setDuration(dur);
                 }}
@@ -1096,7 +1292,7 @@ export function UnifiedMediaViewer({
                   </div>
                 ) : (
                   <video
-                    key={`${item.id}-${effectiveEngine}-${activeAudioTrack?.index ?? 'default'}`}
+                    key={`${item.id}-${effectiveEngine}-${activeAudioTrack?.index ?? 'default'}-${transcodeOffsetSec}`}
                     ref={videoRef}
                     poster={item.thumbnailUrl || undefined}
                     playsInline
@@ -1106,7 +1302,11 @@ export function UnifiedMediaViewer({
                     onLoadedMetadata={(e) => {
                       const v = e.currentTarget;
                       if (Number.isFinite(v.duration) && v.duration > 0) {
-                        setDuration(v.duration);
+                        const reportedTotal =
+                          effectiveEngine === 'transcode'
+                            ? Math.max(item.durationSec || 0, transcodeOffsetSec + v.duration)
+                            : v.duration;
+                        setDuration(reportedTotal);
                       }
                       // If Direct Play opened container without decoding video track (e.g. HEVC on Windows without extension), escalate automatically
                       if (
@@ -1131,10 +1331,19 @@ export function UnifiedMediaViewer({
                     onPlaying={() => setIsBuffering(false)}
                     onWaiting={() => setIsBuffering(true)}
                     onTimeUpdate={(e) => {
+                      if (Date.now() < seekingUntilRef.current) return;
                       const v = e.currentTarget;
-                      setCurrentTime(v.currentTime);
+                      const nextTime =
+                        effectiveEngine === 'transcode'
+                          ? transcodeOffsetSec + v.currentTime
+                          : v.currentTime;
+                      setCurrentTime(nextTime);
                       if (Number.isFinite(v.duration) && v.duration > 0) {
-                        setDuration(v.duration);
+                        const reportedTotal =
+                          effectiveEngine === 'transcode'
+                            ? Math.max(item.durationSec || 0, transcodeOffsetSec + v.duration)
+                            : v.duration;
+                        setDuration(reportedTotal);
                       }
                     }}
                     onEnded={handleVideoEnded}
@@ -1205,6 +1414,15 @@ export function UnifiedMediaViewer({
             />
           )}
 
+          {/* Seek timecode overlay badge for TV remote seeking */}
+          {seekBadge && isVideo && !videoError && (
+            <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
+              <div className="rounded-lg bg-black/80 px-4 py-2 font-mono text-sm font-medium tabular-nums text-white backdrop-blur-md ring-1 ring-white/20 shadow-xl">
+                {seekBadge}
+              </div>
+            </div>
+          )}
+
           {/* Auto-Hiding Bottom Transport Controls + Toggleable Mixed Filmstrip */}
           <div
             ref={bottomDockRef}
@@ -1215,6 +1433,44 @@ export function UnifiedMediaViewer({
                 : 'translate-y-full opacity-0 pointer-events-none'
             }`}
           >
+            {/* Dedicated Full-Width Video Scrubber Row (clean TV D-Pad Left/Right seeking) */}
+            {isVideo && (
+              <div className="mx-auto mb-2.5 flex max-w-4xl items-center gap-3">
+                <span className="w-11 shrink-0 font-mono text-xs tabular-nums text-zinc-300">
+                  {formatDuration(currentTime)}
+                </span>
+
+                <div className="relative flex flex-1 items-center py-1">
+                  <div className="pointer-events-none absolute inset-x-0 h-1.5 rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-[#2563EB]"
+                      style={{
+                        width: `${
+                          duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <input
+                    ref={scrubberRef}
+                    type="range"
+                    min={0}
+                    max={Math.max(0.1, duration)}
+                    step={0.5}
+                    value={Math.min(currentTime, duration || 0)}
+                    onPointerDown={() => setIsScrubbing(true)}
+                    onChange={(e) => handleSeek(Number(e.target.value), false)}
+                    aria-label="Posizione video (frecce sinistra/destra per spostarti)"
+                    className="cinema-range relative z-10 w-full"
+                  />
+                </div>
+
+                <span className="w-11 shrink-0 text-right font-mono text-xs tabular-nums text-zinc-400">
+                  {formatDuration(duration)}
+                </span>
+              </div>
+            )}
+
             <div
               className={`relative mx-auto flex max-w-4xl items-center gap-3 ${
                 showFilmstrip ? 'mb-2.5' : 'mb-0'
@@ -1236,37 +1492,17 @@ export function UnifiedMediaViewer({
 
               {isVideo ? (
                 <>
-                  <span className="w-11 shrink-0 font-mono text-xs tabular-nums text-zinc-300">
-                    {formatDuration(currentTime)}
-                  </span>
-
-                  <div className="relative flex flex-1 items-center">
-                    <div className="pointer-events-none absolute inset-x-0 h-1 rounded-full bg-white/15">
-                      <div
-                        className="h-full rounded-full bg-[#2563EB]"
-                        style={{
-                          width: `${
-                            duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
-                          }%`,
-                        }}
-                      />
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(0.1, duration)}
-                      step={0.05}
-                      value={Math.min(currentTime, duration || 0)}
-                      onPointerDown={() => setIsScrubbing(true)}
-                      onChange={(e) => handleSeek(Number(e.target.value))}
-                      aria-label="Posizione video"
-                      className="cinema-range relative z-10 w-full"
-                    />
+                  <div className="flex flex-1 items-center gap-2 text-xs text-zinc-400 min-w-0">
+                    <span className="hidden sm:inline truncate text-zinc-400">
+                      {isPlaying ? 'In riproduzione' : 'In pausa'}
+                    </span>
+                    {nextItem && (
+                      <span className="hidden md:inline truncate text-zinc-500">
+                        · Prossimo: {nextItem.kind === 'video' ? 'Video' : 'Foto'} —{' '}
+                        {nextItem.title}
+                      </span>
+                    )}
                   </div>
-
-                  <span className="w-11 shrink-0 text-right font-mono text-xs tabular-nums text-zinc-400">
-                    {formatDuration(duration)}
-                  </span>
 
                   {/* Quick Stream Mode & Audio Switcher Popover for Jellyfin videos */}
                   {isJellyfinVideo && (

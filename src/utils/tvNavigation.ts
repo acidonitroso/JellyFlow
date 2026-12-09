@@ -124,26 +124,11 @@ function getVisibleFocusables(root: ParentNode): HTMLElement[] {
   });
 }
 
-/**
- * Spatial 2D focus navigation for TV D-Pad remotes.
- * Returns true if focus moved to a target element.
- */
-export function moveSpatialFocus(
-  direction: SpatialDirection,
-  scopeRoot: ParentNode = document
-): boolean {
-  const candidates = getVisibleFocusables(scopeRoot);
-  if (candidates.length === 0) return false;
-
-  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  if (!active || !candidates.includes(active)) {
-    const first =
-      candidates.find((el) => el.dataset.tvPrimary === 'true') || candidates[0];
-    first.focus({ preventScroll: true });
-    first.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
-    return true;
-  }
-
+function findBestCandidate(
+  active: HTMLElement,
+  candidates: HTMLElement[],
+  direction: SpatialDirection
+): HTMLElement | null {
   const from = active.getBoundingClientRect();
   const fromCx = from.left + from.width / 2;
   const fromCy = from.top + from.height / 2;
@@ -196,10 +181,79 @@ export function moveSpatialFocus(
     }
   }
 
+  return bestEl;
+}
+
+/**
+ * Spatial 2D focus navigation for TV D-Pad remotes.
+ * Properly ignores sticky headers while climbing back up through scrolled grids.
+ * Returns true if focus moved to a target element.
+ */
+export function moveSpatialFocus(
+  direction: SpatialDirection,
+  scopeRoot: ParentNode = document
+): boolean {
+  const candidates = getVisibleFocusables(scopeRoot);
+  if (candidates.length === 0) return false;
+
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (!active || !candidates.includes(active)) {
+    const first =
+      candidates.find((el) => el.dataset.tvPrimary === 'true') || candidates[0];
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    return true;
+  }
+
+  const activeInStickyHeader = Boolean(active.closest('[data-tv-sticky-header="true"]'));
+  let bestEl: HTMLElement | null = null;
+
+  if (direction === 'up' && !activeInStickyHeader) {
+    // Climb all regular page elements (gallery rows, toolbar, breadcrumbs) FIRST;
+    // only enter the sticky TopBar once there is nothing left above in the document.
+    const nonHeaderCandidates = candidates.filter(
+      (el) => !el.closest('[data-tv-sticky-header="true"]')
+    );
+    bestEl = findBestCandidate(active, nonHeaderCandidates, 'up');
+    if (!bestEl) {
+      const headerCandidates = candidates.filter((el) =>
+        Boolean(el.closest('[data-tv-sticky-header="true"]'))
+      );
+      bestEl = findBestCandidate(active, headerCandidates, 'up');
+    }
+  } else if (direction === 'down' && activeInStickyHeader) {
+    // Moving down from the sticky TopBar should target visible elements below the header
+    const headerRect = active
+      .closest('[data-tv-sticky-header="true"]')
+      ?.getBoundingClientRect();
+    const headerBottom = headerRect ? headerRect.bottom - 4 : 60;
+    const belowHeaderCandidates = candidates.filter(
+      (el) =>
+        !el.closest('[data-tv-sticky-header="true"]') &&
+        el.getBoundingClientRect().bottom > headerBottom
+    );
+    bestEl = findBestCandidate(active, belowHeaderCandidates, 'down');
+  } else if ((direction === 'left' || direction === 'right') && activeInStickyHeader) {
+    const headerCandidates = candidates.filter((el) =>
+      Boolean(el.closest('[data-tv-sticky-header="true"]'))
+    );
+    bestEl = findBestCandidate(active, headerCandidates, direction);
+  } else if ((direction === 'left' || direction === 'right') && !activeInStickyHeader) {
+    const nonHeaderCandidates = candidates.filter(
+      (el) => !el.closest('[data-tv-sticky-header="true"]')
+    );
+    bestEl = findBestCandidate(active, nonHeaderCandidates, direction);
+  } else {
+    bestEl = findBestCandidate(active, candidates, direction);
+  }
+
   if (!bestEl) return false;
 
   bestEl.focus({ preventScroll: true });
-  bestEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+  if (!bestEl.closest('[data-tv-sticky-header="true"]')) {
+    const blockMode = direction === 'up' || direction === 'down' ? 'center' : 'nearest';
+    bestEl.scrollIntoView({ behavior: 'smooth', block: blockMode, inline: 'nearest' });
+  }
   return true;
 }
 

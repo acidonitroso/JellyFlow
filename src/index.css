@@ -68,6 +68,14 @@ input[type="range"].cinema-range:hover::-webkit-slider-thumb {
 }
 
 /* High-clarity focus ring for TV remote (D-Pad) and keyboard navigation only */
+button,
+a,
+select,
+input {
+  scroll-margin-top: 96px;
+  scroll-margin-bottom: 64px;
+}
+
 button:focus-visible,
 a:focus-visible,
 select:focus-visible,

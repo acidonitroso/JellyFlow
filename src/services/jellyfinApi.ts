@@ -432,10 +432,12 @@ export function buildJellyfinVideoStreamUrls(
   session: JellyfinSession,
   itemId: string,
   mediaSourceId?: string,
-  audioStreamIndex?: number
+  audioStreamIndex?: number,
+  transcodeStartSec = 0
 ): VideoStreamUrlSet {
   const deviceId = getOrCreateDeviceId();
-  const playSessionId = `jf-${itemId.slice(0, 8)}-${audioStreamIndex ?? 'def'}`;
+  const safeStartSec = Math.max(0, Math.floor(transcodeStartSec));
+  const playSessionId = `jf-${itemId.slice(0, 8)}-${audioStreamIndex ?? 'def'}-${safeStartSec}`;
   const sourceParam = mediaSourceId
     ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}`
     : `&MediaSourceId=${encodeURIComponent(itemId)}`;
@@ -443,6 +445,8 @@ export function buildJellyfinVideoStreamUrls(
     typeof audioStreamIndex === 'number'
       ? `&AudioStreamIndex=${encodeURIComponent(String(audioStreamIndex))}`
       : '';
+  const startTicksParam =
+    safeStartSec > 0 ? `&StartTimeTicks=${safeStartSec * 10_000_000}` : '';
 
   const directUrl = buildMediaEndpointUrl(
     session,
@@ -461,7 +465,7 @@ export function buildJellyfinVideoStreamUrls(
     )}&VideoCodec=h264&AudioCodec=aac&VideoBitrate=16000000&AudioBitrate=256000&MaxWidth=3840&TranscodingMaxAudioChannels=2&SegmentContainer=ts&BreakOnNonKeyFrames=true${sourceParam}${audioParam}`
   );
 
-  // Progressive MP4 fallback if HLS is unavailable
+  // Progressive MP4 fallback (supports server-side seeking via StartTimeTicks)
   const transcodeUrl = buildMediaEndpointUrl(
     session,
     `/Videos/${encodeURIComponent(
@@ -470,7 +474,7 @@ export function buildJellyfinVideoStreamUrls(
       deviceId
     )}&PlaySessionId=${encodeURIComponent(
       playSessionId
-    )}&VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&VideoBitrate=12000000&AudioBitrate=192000&TranscodingMaxAudioChannels=2${sourceParam}${audioParam}`
+    )}&VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&VideoBitrate=12000000&AudioBitrate=192000&TranscodingMaxAudioChannels=2${sourceParam}${audioParam}${startTicksParam}`
   );
 
   return { directUrl, hlsUrl, transcodeUrl };
