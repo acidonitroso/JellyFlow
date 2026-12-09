@@ -5,11 +5,17 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const target = process.env.JELLYFLOW_TARGET || 'web';
+  const isWebOS = target === 'webos';
+  const isAndroidTV = target === 'android-tv';
+  const outDir = isWebOS ? 'dist-webos' : 'dist';
+
   return {
+    base: isWebOS || isAndroidTV ? './' : '/',
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
+      // Copies src/assets into outDir so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
       {
@@ -19,7 +25,7 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(__dirname, outDir);
           const srcAssets = path.resolve(__dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
@@ -28,6 +34,26 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: isWebOS
+      ? {
+          outDir,
+          target: 'es2019',
+          cssCodeSplit: false,
+          rollupOptions: {
+            output: {
+              format: 'iife' as const,
+              inlineDynamicImports: true,
+              entryFileNames: 'assets/jellyflow.js',
+              assetFileNames: 'assets/[name][extname]',
+            },
+          },
+        }
+      : isAndroidTV
+      ? {
+          outDir,
+          target: 'es2020',
+        }
+      : undefined,
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

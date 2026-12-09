@@ -67,6 +67,21 @@ input[type="range"].cinema-range:hover::-webkit-slider-thumb {
   transform: scale(1.25);
 }
 
+/* High-clarity focus ring for TV remote (D-Pad) and keyboard navigation only */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+article:has(> button:focus-visible) {
+  border-color: rgba(37, 99, 235, 0.9);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.55), 0 12px 28px rgba(0, 0, 0, 0.55);
+  transform: scale(1.015);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

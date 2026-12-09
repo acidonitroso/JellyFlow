@@ -1,0 +1,51 @@
+name: Build LG webOS TV IPK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-webos:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build LG webOS single-file bundle
+        env:
+          JELLYFLOW_TARGET: webos
+        run: npm run build
+
+      - name: Prepare LG webOS manifest, icons and splash screen
+        run: node webos/prepare-webos.mjs
+
+      - name: Install LG webOS CLI packager
+        run: npm install --no-save --legacy-peer-deps @webos-tools/cli
+
+      - name: Package LG webOS IPK
+        run: |
+          mkdir -p release-webos
+          npx ares-package --no-minify dist-webos -o release-webos
+
+      - name: Upload LG webOS IPK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: JellyFlow-LG-webOS-IPK
+          path: release-webos/*.ipk
+          if-no-files-found: error
+          retention-days: 30

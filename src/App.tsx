@@ -38,6 +38,13 @@ import type {
   SortMode,
 } from './types/media';
 import { importLocalMediaFiles } from './utils/localFiles';
+import {
+  isBackKeyEvent,
+  isEditableElement,
+  isStandaloneDirectTVApp,
+  moveSpatialFocus,
+  triggerWebOSBack,
+} from './utils/tvNavigation';
 
 const PREFS_KEY = 'jellyflow_prefs_v1';
 
@@ -49,6 +56,7 @@ interface StoredPrefs {
   photoDurationSec: number;
   density: GridDensity;
   preferredStreamMode: PlaybackStreamMode;
+  showFilmstrip: boolean;
 }
 
 function loadPrefs(): StoredPrefs {
@@ -60,6 +68,7 @@ function loadPrefs(): StoredPrefs {
     photoDurationSec: 5,
     density: 'standard',
     preferredStreamMode: 'auto',
+    showFilmstrip: true,
   };
   try {
     const raw = localStorage.getItem(PREFS_KEY);
@@ -77,13 +86,16 @@ export default function App() {
   // Non-sensitive user preferences
   const [savedServerUrl, setSavedServerUrl] = useState(initialPrefs.serverUrl);
   const [savedUsername, setSavedUsername] = useState(initialPrefs.username);
-  const [savedMode, setSavedMode] = useState<ConnectionMode>(initialPrefs.connectionMode);
+  const [savedMode, setSavedMode] = useState<ConnectionMode>(
+    isStandaloneDirectTVApp() ? 'direct' : initialPrefs.connectionMode
+  );
   const [autoAdvance, setAutoAdvance] = useState(initialPrefs.autoAdvance);
   const [photoDurationSec, setPhotoDurationSec] = useState(initialPrefs.photoDurationSec);
   const [density, setDensity] = useState<GridDensity>(initialPrefs.density);
   const [preferredStreamMode, setPreferredStreamMode] = useState<PlaybackStreamMode>(
     initialPrefs.preferredStreamMode
   );
+  const [showFilmstrip, setShowFilmstrip] = useState(initialPrefs.showFilmstrip);
 
   // Jellyfin active session (accessToken held strictly in memory)
   const [session, setSession] = useState<JellyfinSession | null>(null);
@@ -125,6 +137,7 @@ export default function App() {
         photoDurationSec,
         density,
         preferredStreamMode,
+        showFilmstrip,
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
     } catch {
@@ -138,6 +151,7 @@ export default function App() {
     photoDurationSec,
     density,
     preferredStreamMode,
+    showFilmstrip,
   ]);
 
   const localItemsRef = useRef<MediaItem[]>([]);
@@ -159,6 +173,69 @@ export default function App() {
       setToastMsg((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
+
+  // Spatial D-Pad & TV Remote Back navigation when the viewer modal is closed
+  useEffect(() => {
+    if (viewerIndex !== null) return;
+
+    const handleRemoteKeyDown = (e: KeyboardEvent) => {
+      const target = e.target;
+      const inEditable = isEditableElement(target);
+
+      // Inside <select>, let native arrow keys choose options
+      if (target instanceof HTMLSelectElement) {
+        if (isBackKeyEvent(e)) {
+          e.preventDefault();
+          target.blur();
+        }
+        return;
+      }
+
+      if (isBackKeyEvent(e)) {
+        if (inEditable && target instanceof HTMLElement) {
+          e.preventDefault();
+          target.blur();
+          return;
+        }
+        e.preventDefault();
+        if (session && activeSection === 'library' && jfBreadcrumbs.length > 1) {
+          setJfBreadcrumbs((prev) => prev.slice(0, -1));
+          return;
+        }
+        if (activeSection !== 'library') {
+          setActiveSection('library');
+          return;
+        }
+        triggerWebOSBack();
+        return;
+      }
+
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight'
+      ) {
+        // Inside text inputs, allow Left/Right cursor editing; Up/Down moves to adjacent form fields
+        if (inEditable && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+          return;
+        }
+        e.preventDefault();
+        const dir =
+          e.key === 'ArrowUp'
+            ? 'up'
+            : e.key === 'ArrowDown'
+            ? 'down'
+            : e.key === 'ArrowLeft'
+            ? 'left'
+            : 'right';
+        moveSpatialFocus(dir, document);
+      }
+    };
+
+    window.addEventListener('keydown', handleRemoteKeyDown);
+    return () => window.removeEventListener('keydown', handleRemoteKeyDown);
+  }, [viewerIndex, session, activeSection, jfBreadcrumbs.length]);
 
   // Load Jellyfin libraries when connected
   useEffect(() => {
@@ -810,11 +887,13 @@ export default function App() {
           autoAdvance={autoAdvance}
           photoDurationSec={photoDurationSec}
           preferredStreamMode={preferredStreamMode}
+          showFilmstrip={showFilmstrip}
           onChangeIndex={(nextIdx) => setViewerIndex(nextIdx)}
           onClose={() => setViewerIndex(null)}
           onToggleAutoAdvance={() => setAutoAdvance((prev) => !prev)}
           onChangePhotoDuration={(sec) => setPhotoDurationSec(sec)}
           onChangePreferredStreamMode={(mode) => setPreferredStreamMode(mode)}
+          onToggleFilmstrip={() => setShowFilmstrip((prev) => !prev)}
           onToggleFavorite={(item) => void handleToggleFavorite(item)}
         />
       )}

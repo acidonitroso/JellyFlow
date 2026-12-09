@@ -1,11 +1,10 @@
 import type { MediaAlbum, MediaItem } from '../types/media';
-
-const IMG_DOLOMITES = '/src/assets/images/dolomites_golden_ridge_1796817226239.jpg';
-const IMG_AMALFI = '/src/assets/images/amalfi_coast_dusk_1796817226877.jpg';
-const IMG_VENICE = '/src/assets/images/venice_canal_mist_1796817227480.jpg';
-const IMG_ROME = '/src/assets/images/rome_architecture_light_1796817228858.jpg';
-const IMG_SICILY = '/src/assets/images/sicily_volcano_sunset_1796817227659.jpg';
-const IMG_MILAN = '/src/assets/images/milan_tram_rain_1796817229756.jpg';
+import IMG_DOLOMITES from '../assets/images/dolomites_golden_ridge_1796817226239.jpg';
+import IMG_AMALFI from '../assets/images/amalfi_coast_dusk_1796817226877.jpg';
+import IMG_VENICE from '../assets/images/venice_canal_mist_1796817227480.jpg';
+import IMG_ROME from '../assets/images/rome_architecture_light_1796817228858.jpg';
+import IMG_SICILY from '../assets/images/sicily_volcano_sunset_1796817227659.jpg';
+import IMG_MILAN from '../assets/images/milan_tram_rain_1796817229756.jpg';
 
 export const DEMO_ALBUMS: MediaAlbum[] = [
   {

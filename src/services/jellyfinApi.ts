@@ -6,6 +6,11 @@ import type {
   MediaItem,
   SortMode,
 } from '../types/media';
+import {
+  isAndroidTV,
+  isStandaloneDirectTVApp,
+  isWebOSTV,
+} from '../utils/tvNavigation';
 
 const CLIENT_NAME = 'JellyFlow';
 const CLIENT_VERSION = '1.0.0';
@@ -76,14 +81,22 @@ export function isElectronDesktop(): boolean {
 
 export function isMixedContentUrl(rawUrl: string): boolean {
   if (typeof window === 'undefined') return false;
-  if (isElectronDesktop()) return false;
+  if (isElectronDesktop() || isStandaloneDirectTVApp()) return false;
   const clean = normalizeServerUrl(rawUrl);
   return window.location.protocol === 'https:' && clean.startsWith('http://');
 }
 
+function getDeviceLabel(): string {
+  if (isWebOSTV()) return 'LG webOS TV';
+  if (isAndroidTV()) return 'Android TV';
+  if (isElectronDesktop()) return 'Desktop Windows';
+  return 'Web Browser';
+}
+
 export function buildMediaBrowserAuthHeader(token?: string): string {
   const deviceId = getOrCreateDeviceId();
-  const base = `MediaBrowser Client="${CLIENT_NAME}", Device="Web Browser", DeviceId="${deviceId}", Version="${CLIENT_VERSION}"`;
+  const device = getDeviceLabel();
+  const base = `MediaBrowser Client="${CLIENT_NAME}", Device="${device}", DeviceId="${deviceId}", Version="${CLIENT_VERSION}"`;
   return token ? `${base}, Token="${token}"` : base;
 }
 
@@ -133,6 +146,7 @@ class DirectNetworkError extends Error {
 }
 
 function canUseProxyFallback(cleanUrl: string): boolean {
+  if (isStandaloneDirectTVApp()) return false;
   return isElectronDesktop() || !isPrivateOrLocalServerUrl(cleanUrl);
 }
 

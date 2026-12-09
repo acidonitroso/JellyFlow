@@ -19,6 +19,7 @@ import {
   pingJellyfinServer,
 } from '../services/jellyfinApi';
 import type { ConnectionMode, JellyfinSession } from '../types/media';
+import { isStandaloneDirectTVApp } from '../utils/tvNavigation';
 
 interface ServerConnectPanelProps {
   session: JellyfinSession | null;
@@ -39,8 +40,11 @@ export function ServerConnectPanel({
   onDisconnect,
   onUseDemo,
 }: ServerConnectPanelProps) {
+  const isDirectOnlyTv = isStandaloneDirectTVApp();
   const [serverUrl, setServerUrl] = useState(initialServerUrl);
-  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(initialMode);
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
+    isDirectOnlyTv ? 'direct' : initialMode
+  );
   const [authTab, setAuthTab] = useState<'password' | 'apikey'>('password');
   const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState('');
@@ -211,43 +215,50 @@ export function ServerConnectPanel({
                 )}
               </div>
 
-              {/* Connection Mode Segmented Control */}
-              <div>
-                <span className="block text-xs font-medium text-zinc-300">
-                  Modalità di connessione
-                </span>
-                <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-lg bg-[#09090B] p-1 border border-white/[0.08]">
-                  <button
-                    type="button"
-                    onClick={() => setConnectionMode('direct')}
-                    className={`flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
-                      connectionMode === 'direct'
-                        ? 'bg-[#1F1F24] text-white'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Diretta (NAS / LAN / HTTPS)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConnectionMode('proxy')}
-                    className={`flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
-                      connectionMode === 'proxy'
-                        ? 'bg-[#1F1F24] text-white'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Proxy (HTTPS pubblico)</span>
-                  </button>
+              {/* Connection Mode Segmented Control (hidden on standalone TV apps which always use Direct LAN) */}
+              {isDirectOnlyTv ? (
+                <div className="rounded-lg border border-white/[0.08] bg-[#09090B] px-3.5 py-2.5 text-xs text-zinc-400">
+                  Modalità TV attiva: connessione diretta sulla rete locale (es.{' '}
+                  <span className="font-mono text-zinc-200">http://192.168.1.50:8096</span>) senza blocchi CORS.
                 </div>
-                <p className="mt-1.5 text-xs text-zinc-500">
-                  {connectionMode === 'direct'
-                    ? 'Collega il browser direttamente al server Jellyfin: massima velocità e supporto per reti locali o Tailscale.'
-                    : 'Instrada le richieste tramite il server locale per aggirare eventuali restrizioni CORS su domini HTTPS pubblici.'}
-                </p>
-              </div>
+              ) : (
+                <div>
+                  <span className="block text-xs font-medium text-zinc-300">
+                    Modalità di connessione
+                  </span>
+                  <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-lg bg-[#09090B] p-1 border border-white/[0.08]">
+                    <button
+                      type="button"
+                      onClick={() => setConnectionMode('direct')}
+                      className={`flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
+                        connectionMode === 'direct'
+                          ? 'bg-[#1F1F24] text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Diretta (NAS / LAN / HTTPS)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConnectionMode('proxy')}
+                      className={`flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
+                        connectionMode === 'proxy'
+                          ? 'bg-[#1F1F24] text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Proxy (HTTPS pubblico)</span>
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-xs text-zinc-500">
+                    {connectionMode === 'direct'
+                      ? 'Collega il browser direttamente al server Jellyfin: massima velocità e supporto per reti locali o Tailscale.'
+                      : 'Instrada le richieste tramite il server locale per aggirare eventuali restrizioni CORS su domini HTTPS pubblici.'}
+                  </p>
+                </div>
+              )}
 
               {/* Auth Method Tabs */}
               <div>

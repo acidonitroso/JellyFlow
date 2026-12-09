@@ -1,0 +1,210 @@
+/**
+ * Platform detection & 2D spatial D-Pad navigation utilities
+ * for Android TV (Capacitor) and LG webOS Smart TVs.
+ * Completely unobtrusive for mouse/desktop users.
+ */
+
+export type SpatialDirection = 'up' | 'down' | 'left' | 'right';
+
+interface CapacitorWindow {
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+  };
+  webOSSystem?: {
+    platformBack?: () => void;
+    close?: () => void;
+  };
+  PalmSystem?: unknown;
+}
+
+export function isCapacitorNative(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as CapacitorWindow;
+  return Boolean(w.Capacitor?.isNativePlatform?.());
+}
+
+export function isWebOSTV(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as CapacitorWindow;
+  if (w.webOSSystem || w.PalmSystem) return true;
+  return /web0s|webos/i.test(navigator.userAgent);
+}
+
+export function isAndroidTV(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isCapacitorNative()) return true;
+  return /android tv|googletv|bravia|mibox|shield|aft[a-z0-9]|smarttv/i.test(
+    navigator.userAgent
+  );
+}
+
+export function isTVPlatform(): boolean {
+  return isWebOSTV() || isAndroidTV();
+}
+
+export function isStandaloneDirectTVApp(): boolean {
+  return isCapacitorNative() || isWebOSTV();
+}
+
+export function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'TEXTAREA' || target.isContentEditable) return true;
+  if (tag === 'INPUT') {
+    const type = (target as HTMLInputElement).type;
+    return type !== 'range' && type !== 'button' && type !== 'checkbox' && type !== 'radio';
+  }
+  return false;
+}
+
+/**
+ * Detects standard Escape, Android TV Back, and LG webOS Back (keyCode 461).
+ */
+export function isBackKeyEvent(e: KeyboardEvent): boolean {
+  if (
+    e.key === 'Escape' ||
+    e.key === 'BrowserBack' ||
+    e.key === 'GoBack' ||
+    e.key === 'XF86Back' ||
+    e.keyCode === 461 ||
+    e.keyCode === 10009
+  ) {
+    return true;
+  }
+  if (e.key === 'Backspace' && !isEditableElement(e.target)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Maps Android TV & LG webOS hardware media remote keys.
+ */
+export function getMediaRemoteAction(
+  e: KeyboardEvent
+): 'playPause' | 'play' | 'pause' | 'next' | 'prev' | 'stop' | null {
+  const key = e.key;
+  const code = e.keyCode;
+
+  if (key === 'MediaPlayPause' || code === 179) return 'playPause';
+  if (key === 'MediaPlay' || code === 415) return 'play';
+  if (key === 'MediaPause' || code === 19) return 'pause';
+  if (key === 'MediaTrackNext' || key === 'MediaFastForward' || code === 417) return 'next';
+  if (key === 'MediaTrackPrevious' || key === 'MediaRewind' || code === 412) return 'prev';
+  if (key === 'MediaStop' || code === 413) return 'stop';
+  return null;
+}
+
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'a[href]',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex="0"]',
+].join(',');
+
+function getVisibleFocusables(root: ParentNode): HTMLElement[] {
+  const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  return nodes.filter((el) => {
+    if (el.dataset.tvSkip === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    const style = window.getComputedStyle(el);
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.pointerEvents === 'none' ||
+      Number(style.opacity) === 0
+    ) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+}
+
+/**
+ * Spatial 2D focus navigation for TV D-Pad remotes.
+ * Returns true if focus moved to a target element.
+ */
+export function moveSpatialFocus(
+  direction: SpatialDirection,
+  scopeRoot: ParentNode = document
+): boolean {
+  const candidates = getVisibleFocusables(scopeRoot);
+  if (candidates.length === 0) return false;
+
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (!active || !candidates.includes(active)) {
+    const first =
+      candidates.find((el) => el.dataset.tvPrimary === 'true') || candidates[0];
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    return true;
+  }
+
+  const from = active.getBoundingClientRect();
+  const fromCx = from.left + from.width / 2;
+  const fromCy = from.top + from.height / 2;
+
+  let bestEl: HTMLElement | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const el of candidates) {
+    if (el === active) continue;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+
+    const dx = cx - fromCx;
+    const dy = cy - fromCy;
+
+    let primaryDist = 0;
+    let secondaryDist = 0;
+    let overlaps = false;
+
+    if (direction === 'right') {
+      if (dx <= 4) continue;
+      primaryDist = Math.max(0, r.left - from.right) + dx * 0.35;
+      secondaryDist = Math.abs(dy);
+      overlaps = r.bottom > from.top + 4 && r.top < from.bottom - 4;
+    } else if (direction === 'left') {
+      if (dx >= -4) continue;
+      primaryDist = Math.max(0, from.left - r.right) + Math.abs(dx) * 0.35;
+      secondaryDist = Math.abs(dy);
+      overlaps = r.bottom > from.top + 4 && r.top < from.bottom - 4;
+    } else if (direction === 'down') {
+      if (dy <= 4) continue;
+      primaryDist = Math.max(0, r.top - from.bottom) + dy * 0.35;
+      secondaryDist = Math.abs(dx);
+      overlaps = r.right > from.left + 4 && r.left < from.right - 4;
+    } else {
+      if (dy >= -4) continue;
+      primaryDist = Math.max(0, from.top - r.bottom) + Math.abs(dy) * 0.35;
+      secondaryDist = Math.abs(dx);
+      overlaps = r.right > from.left + 4 && r.left < from.right - 4;
+    }
+
+    // Strongly favor candidates aligned along the requested navigation lane
+    const lateralWeight = overlaps ? 0.8 : 2.6;
+    const score = primaryDist + secondaryDist * lateralWeight;
+
+    if (score < bestScore) {
+      bestScore = score;
+      bestEl = el;
+    }
+  }
+
+  if (!bestEl) return false;
+
+  bestEl.focus({ preventScroll: true });
+  bestEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+  return true;
+}
+
+export function triggerWebOSBack(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as CapacitorWindow;
+  w.webOSSystem?.platformBack?.();
+}

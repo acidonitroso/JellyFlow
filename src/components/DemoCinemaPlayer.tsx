@@ -10,6 +10,7 @@ interface DemoCinemaPlayerProps {
   onTimeUpdate: (currentTime: number, duration: number) => void;
   onEnded: () => void;
   onTogglePlay: () => void;
+  expanded?: boolean;
 }
 
 /**
@@ -26,6 +27,7 @@ export function DemoCinemaPlayer({
   onTimeUpdate,
   onEnded,
   onTogglePlay,
+  expanded = false,
 }: DemoCinemaPlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -232,7 +234,7 @@ export function DemoCinemaPlayer({
         ref={canvasRef}
         width={1280}
         height={720}
-        className="max-h-[76vh] max-w-[92vw] object-contain"
+        className={`${expanded ? 'max-h-[calc(100vh-104px)] max-w-[94vw]' : 'max-h-[76vh] max-w-[92vw]'} object-contain`}
         aria-label={`Riproduzione video: ${item.title}`}
       />
     </div>

@@ -33,7 +33,8 @@ export function MediaCard({
       <button
         type="button"
         onClick={() => onOpen(index)}
-        className="block w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563EB]"
+        data-tv-primary={index === 0 ? 'true' : undefined}
+        className="block w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563EB] focus-visible:bg-white/[0.03]"
         aria-label={`Apri ${isVideo ? 'video' : 'foto'}: ${item.title}`}
       >
         <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#18181B]">
@@ -129,9 +130,10 @@ export function MediaCard({
         </div>
       </button>
 
-      {/* Favorite button (40px touch target) */}
+      {/* Favorite button (40px touch target; skipped by TV D-Pad so arrows jump cleanly between media cards) */}
       <button
         type="button"
+        data-tv-skip="true"
         onClick={(e) => {
           e.stopPropagation();
           onToggleFavorite(item);
