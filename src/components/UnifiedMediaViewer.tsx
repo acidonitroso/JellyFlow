@@ -6,6 +6,7 @@ import {
   Film,
   Heart,
   Info,
+  Loader2,
   Maximize2,
   Minimize2,
   Pause,
@@ -88,17 +89,29 @@ export function UnifiedMediaViewer({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(item?.durationSec || 0);
-  const [fallbackEngine, setFallbackEngine] = useState<ActiveEngine | null>(null);
-  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
-  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | undefined>(
-    undefined
-  );
+  const [isBuffering, setIsBuffering] = useState(false);
+
+  // Scoped strictly to item.id so previous item state never bleeds into Render #1 of next item
+  const [fallbackState, setFallbackState] = useState<{
+    itemId: string;
+    engine: ActiveEngine;
+    reason: string;
+  } | null>(null);
+  const [audioOverrides, setAudioOverrides] = useState<Record<string, number>>({});
   const [videoError, setVideoError] = useState<string | null>(null);
   const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
   const [demoSeekRequest, setDemoSeekRequest] = useState<{
     time: number;
     seq: number;
   } | null>(null);
+
+  // Live refs so async video events (MANIFEST_PARSED / canplay) never read stale closures
+  const isPlayingRef = useRef(isPlaying);
+  const mutedRef = useRef(muted);
+  const playbackRateRef = useRef(playbackRate);
+  isPlayingRef.current = isPlaying;
+  mutedRef.current = muted;
+  playbackRateRef.current = playbackRate;
 
   // Photo-specific state
   const [photoProgress, setPhotoProgress] = useState(0);
@@ -118,11 +131,25 @@ export function UnifiedMediaViewer({
   const isDemoVideo = isVideo && item.origin === 'demo' && !item.videoDirectUrl;
   const isJellyfinVideo = isVideo && item.origin === 'jellyfin';
 
-  // Compute active audio track metadata
+  const fallbackEngine =
+    fallbackState && item && fallbackState.itemId === item.id
+      ? fallbackState.engine
+      : null;
+  const fallbackReason =
+    fallbackState && item && fallbackState.itemId === item.id
+      ? fallbackState.reason
+      : null;
+
+  const selectedAudioIndex = item ? audioOverrides[item.id] : undefined;
+
+  // Compute active audio track metadata (immediately accurate on Render #1!)
   const activeAudioTrack = useMemo(() => {
     if (!item?.audioTracks?.length) return undefined;
     if (typeof selectedAudioIndex === 'number') {
-      return item.audioTracks.find((t) => t.index === selectedAudioIndex);
+      return (
+        item.audioTracks.find((t) => t.index === selectedAudioIndex) ||
+        item.audioTracks[0]
+      );
     }
     return item.audioTracks.find((t) => t.isDefault) || item.audioTracks[0];
   }, [item?.audioTracks, selectedAudioIndex]);
@@ -144,12 +171,13 @@ export function UnifiedMediaViewer({
     if (!isJellyfinVideo) return 'direct';
     if (fallbackEngine) return fallbackEngine;
     if (preferredStreamMode !== 'auto') return preferredStreamMode;
-    // If user switched away from the default audio track, route via HLS so Jellyfin serves that exact track
+    // If user explicitly switched away from the default audio track, route via HLS
     if (
       typeof selectedAudioIndex === 'number' &&
       item?.audioTracks?.length &&
       selectedAudioIndex !==
-        (item.audioTracks.find((t) => t.isDefault)?.index ?? item.audioTracks[0].index)
+        (item.audioTracks.find((t) => t.isDefault)?.index ??
+          item.audioTracks[0].index)
     ) {
       return 'hls';
     }
@@ -202,31 +230,63 @@ export function UnifiedMediaViewer({
     onChangeIndex((currentIndex - 1 + items.length) % items.length);
   }, [currentIndex, items.length, onChangeIndex]);
 
+  // Helper that safely starts playback without mistaking AbortError for pause
+  const safePlayVideo = useCallback((video: HTMLVideoElement) => {
+    if (!isPlayingRef.current) return;
+    video.playbackRate = playbackRateRef.current;
+    video.muted = mutedRef.current;
+
+    if (resumeTimeRef.current > 0.5 && video.readyState >= 1) {
+      try {
+        video.currentTime = resumeTimeRef.current;
+      } catch {
+        // ignore if not seekable yet
+      }
+      resumeTimeRef.current = 0;
+    }
+
+    const playPromise = video.play();
+    if (playPromise !== undefined) {
+      playPromise.catch((err: unknown) => {
+        const name = err instanceof Error ? err.name : '';
+        // AbortError happens transiently when a new load supersedes an earlier play(); never pause for it
+        if (name === 'AbortError') return;
+        if (name === 'NotAllowedError' && !video.muted) {
+          video.muted = true;
+          mutedRef.current = true;
+          setMuted(true);
+          setAutoplayMutedNotice(true);
+          void video.play().catch((retryErr: unknown) => {
+            const retryName = retryErr instanceof Error ? retryErr.name : '';
+            if (retryName !== 'AbortError') {
+              setIsPlaying(false);
+            }
+          });
+        }
+      });
+    }
+  }, []);
+
   // Reset per-item states cleanly when switching item
   useEffect(() => {
     resumeTimeRef.current = 0;
     setCurrentTime(0);
     setDuration(item?.durationSec || 0);
-    setFallbackEngine(null);
-    setFallbackReason(null);
-    setSelectedAudioIndex(
-      item?.audioTracks?.find((t) => t.isDefault)?.index ??
-        item?.audioTracks?.[0]?.index
-    );
     setVideoError(null);
     setAutoplayMutedNotice(false);
     setPhotoProgress(0);
     photoProgressRef.current = 0;
     setZoom(1);
     setImgLoaded(false);
+    isPlayingRef.current = true;
     setIsPlaying(true);
+    setIsBuffering(Boolean(item?.kind === 'video' && item?.origin !== 'demo'));
     setShowStreamMenu(false);
-  }, [item?.id, item?.durationSec]);
+  }, [item?.id, item?.durationSec, item?.kind, item?.origin]);
 
   // Reset runtime fallback whenever user manually picks a mode or audio track
   useEffect(() => {
-    setFallbackEngine(null);
-    setFallbackReason(null);
+    setFallbackState(null);
     setVideoError(null);
   }, [preferredStreamMode, selectedAudioIndex]);
 
@@ -279,7 +339,8 @@ export function UnifiedMediaViewer({
   // Runtime automatic fallback escalation: Direct -> HLS -> Transcode MP4
   const triggerPlaybackFallback = useCallback(
     (reason: string) => {
-      if (!isJellyfinVideo) {
+      if (!item || !isJellyfinVideo) {
+        setIsBuffering(false);
         setVideoError(
           'Questo formato video locale non è supportato dai decoder nativi del browser.'
         );
@@ -288,25 +349,24 @@ export function UnifiedMediaViewer({
 
       if (effectiveEngine === 'direct' && resolvedStreamUrls?.hlsUrl) {
         resumeTimeRef.current = videoRef.current?.currentTime || 0;
-        setFallbackEngine('hls');
-        setFallbackReason(reason);
+        setFallbackState({ itemId: item.id, engine: 'hls', reason });
         setVideoError(null);
         return;
       }
 
       if (effectiveEngine !== 'transcode' && resolvedStreamUrls?.transcodeUrl) {
         resumeTimeRef.current = videoRef.current?.currentTime || 0;
-        setFallbackEngine('transcode');
-        setFallbackReason(reason);
+        setFallbackState({ itemId: item.id, engine: 'transcode', reason });
         setVideoError(null);
         return;
       }
 
+      setIsBuffering(false);
       setVideoError(
         'Impossibile riprodurre questo video. Verifica che FFmpeg/transcodifica sia attiva sul server Jellyfin.'
       );
     },
-    [isJellyfinVideo, effectiveEngine, resolvedStreamUrls]
+    [item, isJellyfinVideo, effectiveEngine, resolvedStreamUrls]
   );
 
   // Attach HLS.js or direct/transcode source to the <video> element
@@ -315,37 +375,12 @@ export function UnifiedMediaViewer({
     const video = videoRef.current;
     if (!video) return;
 
-    // Clean up any previous Hls instance
+    setIsBuffering(true);
+
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
-
-    const attemptAutoPlay = () => {
-      video.playbackRate = playbackRate;
-      video.muted = muted;
-      if (resumeTimeRef.current > 0.5) {
-        try {
-          video.currentTime = resumeTimeRef.current;
-        } catch {
-          // ignore if not yet seekable
-        }
-        resumeTimeRef.current = 0;
-      }
-      if (!isPlaying) return;
-      const p = video.play();
-      if (p !== undefined) {
-        p.catch(() => {
-          // Retry muted immediately if browser policy blocks unmuted autoplay
-          video.muted = true;
-          setMuted(true);
-          setAutoplayMutedNotice(true);
-          void video.play().catch(() => {
-            setIsPlaying(false);
-          });
-        });
-      }
-    };
 
     const caps = getBrowserCodecCapabilities();
 
@@ -364,7 +399,7 @@ export function UnifiedMediaViewer({
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           resumeTimeRef.current = 0;
-          attemptAutoPlay();
+          safePlayVideo(video);
         });
 
         hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -389,11 +424,10 @@ export function UnifiedMediaViewer({
       if (caps.nativeHls) {
         video.src = activeStreamUrl;
         video.load();
-        attemptAutoPlay();
+        safePlayVideo(video);
         return;
       }
 
-      // Browser supports neither hls.js MSE nor native HLS -> fall back to MP4 transcode
       triggerPlaybackFallback(
         'HLS non supportato dal browser: passaggio automatico a MP4'
       );
@@ -403,7 +437,7 @@ export function UnifiedMediaViewer({
     // Direct Play or Progressive Transcode MP4
     video.src = activeStreamUrl;
     video.load();
-    attemptAutoPlay();
+    safePlayVideo(video);
 
     return () => {
       if (hlsRef.current) {
@@ -411,7 +445,15 @@ export function UnifiedMediaViewer({
         hlsRef.current = null;
       }
     };
-  }, [isVideo, isDemoVideo, activeStreamUrl, effectiveEngine, triggerPlaybackFallback]);
+  }, [
+    item?.id,
+    isVideo,
+    isDemoVideo,
+    activeStreamUrl,
+    effectiveEngine,
+    safePlayVideo,
+    triggerPlaybackFallback,
+  ]);
 
   // Sync play/pause, mute, and playbackRate without reloading the stream
   useEffect(() => {
@@ -424,17 +466,12 @@ export function UnifiedMediaViewer({
 
     if (isPlaying) {
       if (video.paused && video.readyState >= 1) {
-        void video.play().catch(() => {
-          video.muted = true;
-          setMuted(true);
-          setAutoplayMutedNotice(true);
-          void video.play().catch(() => setIsPlaying(false));
-        });
+        safePlayVideo(video);
       }
     } else if (!video.paused) {
       video.pause();
     }
-  }, [isVideo, isDemoVideo, isPlaying, muted, playbackRate]);
+  }, [isVideo, isDemoVideo, isPlaying, muted, playbackRate, safePlayVideo]);
 
   // Continuous photo auto-advance timer
   useEffect(() => {
@@ -811,7 +848,11 @@ export function UnifiedMediaViewer({
                           type="button"
                           onClick={() => {
                             setVideoError(null);
-                            setFallbackEngine('transcode');
+                            setFallbackState({
+                              itemId: item.id,
+                              engine: 'transcode',
+                              reason: 'Transcode MP4 forzato manualmente',
+                            });
                           }}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8]"
                         >
@@ -830,6 +871,7 @@ export function UnifiedMediaViewer({
                   </div>
                 ) : (
                   <video
+                    key={`${item.id}-${effectiveEngine}-${activeAudioTrack?.index ?? 'default'}`}
                     ref={videoRef}
                     poster={item.thumbnailUrl || undefined}
                     playsInline
@@ -841,7 +883,28 @@ export function UnifiedMediaViewer({
                       if (Number.isFinite(v.duration) && v.duration > 0) {
                         setDuration(v.duration);
                       }
+                      // If Direct Play opened container without decoding video track (e.g. HEVC on Windows without extension), escalate automatically
+                      if (
+                        isJellyfinVideo &&
+                        effectiveEngine === 'direct' &&
+                        v.videoWidth === 0 &&
+                        v.readyState >= 1
+                      ) {
+                        triggerPlaybackFallback(
+                          'Traccia video non decodificata in Direct Play: passaggio automatico a HLS H.264'
+                        );
+                        return;
+                      }
+                      if (v.readyState >= 2) {
+                        safePlayVideo(v);
+                      }
                     }}
+                    onCanPlay={(e) => {
+                      setIsBuffering(false);
+                      safePlayVideo(e.currentTarget);
+                    }}
+                    onPlaying={() => setIsBuffering(false)}
+                    onWaiting={() => setIsBuffering(true)}
                     onTimeUpdate={(e) => {
                       const v = e.currentTarget;
                       setCurrentTime(v.currentTime);
@@ -859,6 +922,15 @@ export function UnifiedMediaViewer({
                     }}
                     className="max-h-[76vh] max-w-[92vw] cursor-pointer rounded-lg bg-black object-contain shadow-2xl"
                   />
+                )}
+
+                {isBuffering && !videoError && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <div className="inline-flex items-center gap-2 rounded-lg bg-black/70 px-3.5 py-2 text-xs font-medium text-zinc-100 backdrop-blur-sm ring-1 ring-white/15">
+                      <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" aria-hidden="true" />
+                      <span>Avvio video ({engineShortLabel})...</span>
+                    </div>
+                  </div>
                 )}
 
                 {autoplayMutedNotice && !videoError && (
@@ -962,7 +1034,8 @@ export function UnifiedMediaViewer({
                       value={activeAudioTrack?.index ?? ''}
                       onChange={(e) => {
                         resumeTimeRef.current = videoRef.current?.currentTime || 0;
-                        setSelectedAudioIndex(Number(e.target.value));
+                        const nextIdx = Number(e.target.value);
+                        setAudioOverrides((prev) => ({ ...prev, [item.id]: nextIdx }));
                       }}
                       className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"
                     >
@@ -1204,7 +1277,11 @@ export function UnifiedMediaViewer({
                             onChange={(e) => {
                               resumeTimeRef.current =
                                 videoRef.current?.currentTime || 0;
-                              setSelectedAudioIndex(Number(e.target.value));
+                              const nextIdx = Number(e.target.value);
+                              setAudioOverrides((prev) => ({
+                                ...prev,
+                                [item.id]: nextIdx,
+                              }));
                               setShowStreamMenu(false);
                             }}
                             className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"

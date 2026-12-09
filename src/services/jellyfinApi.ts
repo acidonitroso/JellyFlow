@@ -421,9 +421,10 @@ export function buildJellyfinVideoStreamUrls(
   audioStreamIndex?: number
 ): VideoStreamUrlSet {
   const deviceId = getOrCreateDeviceId();
+  const playSessionId = `jf-${itemId.slice(0, 8)}-${audioStreamIndex ?? 'def'}`;
   const sourceParam = mediaSourceId
     ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}`
-    : '';
+    : `&MediaSourceId=${encodeURIComponent(itemId)}`;
   const audioParam =
     typeof audioStreamIndex === 'number'
       ? `&AudioStreamIndex=${encodeURIComponent(String(audioStreamIndex))}`
@@ -441,6 +442,8 @@ export function buildJellyfinVideoStreamUrls(
       itemId
     )}/master.m3u8?DeviceId=${encodeURIComponent(
       deviceId
+    )}&PlaySessionId=${encodeURIComponent(
+      playSessionId
     )}&VideoCodec=h264&AudioCodec=aac&VideoBitrate=16000000&AudioBitrate=256000&MaxWidth=3840&TranscodingMaxAudioChannels=2&SegmentContainer=ts&BreakOnNonKeyFrames=true${sourceParam}${audioParam}`
   );
 
@@ -451,6 +454,8 @@ export function buildJellyfinVideoStreamUrls(
       itemId
     )}/stream.mp4?DeviceId=${encodeURIComponent(
       deviceId
+    )}&PlaySessionId=${encodeURIComponent(
+      playSessionId
     )}&VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&VideoBitrate=12000000&AudioBitrate=192000&TranscodingMaxAudioChannels=2${sourceParam}${audioParam}`
   );
 
