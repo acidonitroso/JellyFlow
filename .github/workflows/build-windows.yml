@@ -1,0 +1,49 @@
+name: Build Windows EXE (Electron)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm install
+
+      - name: Build web frontend bundle
+        run: npm run build
+
+      - name: Generate desktop application icon
+        run: node electron/generate-icon.mjs
+
+      - name: Install Electron packager tools
+        run: npm install --no-save electron@35 electron-builder@26
+
+      - name: Package Windows Portable and Setup EXE
+        run: npx electron-builder --win --config electron-builder.yml --publish never
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: JellyFlow-Windows-EXE
+          path: |
+            release/JellyFlow-Portable-*.exe
+            release/JellyFlow-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 30

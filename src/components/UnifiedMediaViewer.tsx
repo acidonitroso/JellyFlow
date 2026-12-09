@@ -1,0 +1,1326 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Film,
+  Heart,
+  Info,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { buildJellyfinVideoStreamUrls } from '../services/jellyfinApi';
+import type {
+  JellyfinSession,
+  MediaItem,
+  PlaybackStreamMode,
+} from '../types/media';
+import {
+  analyzeCodecCompatibility,
+  getBrowserCodecCapabilities,
+} from '../utils/codecSupport';
+import {
+  formatDuration,
+  formatItalianDate,
+  formatResolutionLabel,
+} from '../utils/formatters';
+import { DemoCinemaPlayer } from './DemoCinemaPlayer';
+
+interface UnifiedMediaViewerProps {
+  items: MediaItem[];
+  currentIndex: number;
+  session: JellyfinSession | null;
+  autoAdvance: boolean;
+  photoDurationSec: number;
+  preferredStreamMode: PlaybackStreamMode;
+  onChangeIndex: (nextIndex: number) => void;
+  onClose: () => void;
+  onToggleAutoAdvance: () => void;
+  onChangePhotoDuration: (sec: number) => void;
+  onChangePreferredStreamMode: (mode: PlaybackStreamMode) => void;
+  onToggleFavorite: (item: MediaItem) => void;
+}
+
+type ActiveEngine = 'direct' | 'hls' | 'transcode';
+
+const SPEED_OPTIONS = [0.5, 1, 1.5, 2];
+const PHOTO_DURATION_OPTIONS = [3, 5, 8];
+const STREAM_MODE_OPTIONS: Array<{ id: PlaybackStreamMode; label: string }> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'direct', label: 'Direct' },
+  { id: 'hls', label: 'HLS' },
+  { id: 'transcode', label: 'MP4' },
+];
+
+export function UnifiedMediaViewer({
+  items,
+  currentIndex,
+  session,
+  autoAdvance,
+  photoDurationSec,
+  preferredStreamMode,
+  onChangeIndex,
+  onClose,
+  onToggleAutoAdvance,
+  onChangePhotoDuration,
+  onChangePreferredStreamMode,
+  onToggleFavorite,
+}: UnifiedMediaViewerProps) {
+  const item = items[currentIndex];
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const resumeTimeRef = useRef<number>(0);
+
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(item?.durationSec || 0);
+  const [fallbackEngine, setFallbackEngine] = useState<ActiveEngine | null>(null);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | undefined>(
+    undefined
+  );
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
+  const [demoSeekRequest, setDemoSeekRequest] = useState<{
+    time: number;
+    seq: number;
+  } | null>(null);
+
+  // Photo-specific state
+  const [photoProgress, setPhotoProgress] = useState(0);
+  const photoProgressRef = useRef(0);
+  const [zoom, setZoom] = useState(1);
+  const [imgLoaded, setImgLoaded] = useState(false);
+
+  // Chrome & inspector state
+  const [showInfo, setShowInfo] = useState(false);
+  const [showStreamMenu, setShowStreamMenu] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Touch swipe tracking
+  const touchStartX = useRef<number | null>(null);
+
+  const isVideo = item?.kind === 'video';
+  const isDemoVideo = isVideo && item.origin === 'demo' && !item.videoDirectUrl;
+  const isJellyfinVideo = isVideo && item.origin === 'jellyfin';
+
+  // Compute active audio track metadata
+  const activeAudioTrack = useMemo(() => {
+    if (!item?.audioTracks?.length) return undefined;
+    if (typeof selectedAudioIndex === 'number') {
+      return item.audioTracks.find((t) => t.index === selectedAudioIndex);
+    }
+    return item.audioTracks.find((t) => t.isDefault) || item.audioTracks[0];
+  }, [item?.audioTracks, selectedAudioIndex]);
+
+  // Proactive codec compatibility decision
+  const codecDecision = useMemo(() => {
+    if (!item || !isVideo) {
+      return {
+        recommendedMode: 'direct' as ActiveEngine,
+        reason: '',
+        needsTranscode: false,
+      };
+    }
+    return analyzeCodecCompatibility(item, activeAudioTrack?.codec);
+  }, [item, isVideo, activeAudioTrack?.codec]);
+
+  // Determine the effective playback engine (Auto smart probe, manual override, or runtime fallback)
+  const effectiveEngine: ActiveEngine = useMemo(() => {
+    if (!isJellyfinVideo) return 'direct';
+    if (fallbackEngine) return fallbackEngine;
+    if (preferredStreamMode !== 'auto') return preferredStreamMode;
+    // If user switched away from the default audio track, route via HLS so Jellyfin serves that exact track
+    if (
+      typeof selectedAudioIndex === 'number' &&
+      item?.audioTracks?.length &&
+      selectedAudioIndex !==
+        (item.audioTracks.find((t) => t.isDefault)?.index ?? item.audioTracks[0].index)
+    ) {
+      return 'hls';
+    }
+    return codecDecision.recommendedMode;
+  }, [
+    isJellyfinVideo,
+    fallbackEngine,
+    preferredStreamMode,
+    selectedAudioIndex,
+    item?.audioTracks,
+    codecDecision.recommendedMode,
+  ]);
+
+  // Build resolved stream URLs (dynamically respects selectedAudioIndex for Jellyfin)
+  const resolvedStreamUrls = useMemo(() => {
+    if (!item || !isVideo || isDemoVideo) return null;
+    if (isJellyfinVideo && session) {
+      return buildJellyfinVideoStreamUrls(
+        session,
+        item.id,
+        item.mediaSourceId,
+        activeAudioTrack?.index
+      );
+    }
+    return {
+      directUrl: item.videoDirectUrl || '',
+      hlsUrl: item.videoHlsUrl || '',
+      transcodeUrl: item.videoTranscodeUrl || '',
+    };
+  }, [item, isVideo, isDemoVideo, isJellyfinVideo, session, activeAudioTrack?.index]);
+
+  const activeStreamUrl = useMemo(() => {
+    if (!resolvedStreamUrls) return undefined;
+    if (effectiveEngine === 'hls' && resolvedStreamUrls.hlsUrl) {
+      return resolvedStreamUrls.hlsUrl;
+    }
+    if (effectiveEngine === 'transcode' && resolvedStreamUrls.transcodeUrl) {
+      return resolvedStreamUrls.transcodeUrl;
+    }
+    return resolvedStreamUrls.directUrl || resolvedStreamUrls.transcodeUrl;
+  }, [resolvedStreamUrls, effectiveEngine]);
+
+  const goNext = useCallback(() => {
+    if (items.length <= 1) return;
+    onChangeIndex((currentIndex + 1) % items.length);
+  }, [currentIndex, items.length, onChangeIndex]);
+
+  const goPrev = useCallback(() => {
+    if (items.length <= 1) return;
+    onChangeIndex((currentIndex - 1 + items.length) % items.length);
+  }, [currentIndex, items.length, onChangeIndex]);
+
+  // Reset per-item states cleanly when switching item
+  useEffect(() => {
+    resumeTimeRef.current = 0;
+    setCurrentTime(0);
+    setDuration(item?.durationSec || 0);
+    setFallbackEngine(null);
+    setFallbackReason(null);
+    setSelectedAudioIndex(
+      item?.audioTracks?.find((t) => t.isDefault)?.index ??
+        item?.audioTracks?.[0]?.index
+    );
+    setVideoError(null);
+    setAutoplayMutedNotice(false);
+    setPhotoProgress(0);
+    photoProgressRef.current = 0;
+    setZoom(1);
+    setImgLoaded(false);
+    setIsPlaying(true);
+    setShowStreamMenu(false);
+  }, [item?.id, item?.durationSec]);
+
+  // Reset runtime fallback whenever user manually picks a mode or audio track
+  useEffect(() => {
+    setFallbackEngine(null);
+    setFallbackReason(null);
+    setVideoError(null);
+  }, [preferredStreamMode, selectedAudioIndex]);
+
+  // Predictive Lookahead Preloader (preloads n+1, n+2, n-1 photos)
+  useEffect(() => {
+    if (!items.length) return;
+    const candidateIndices = [
+      (currentIndex + 1) % items.length,
+      (currentIndex + 2) % items.length,
+      (currentIndex - 1 + items.length) % items.length,
+    ];
+    const uniqueIndices = Array.from(new Set(candidateIndices)).filter(
+      (idx) => idx !== currentIndex
+    );
+    const preloadedImages: HTMLImageElement[] = [];
+
+    for (const idx of uniqueIndices) {
+      const target = items[idx];
+      if (!target) continue;
+      const url = target.kind === 'photo' ? target.fullUrl : target.thumbnailUrl;
+      if (url) {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = url;
+        preloadedImages.push(img);
+      }
+    }
+
+    return () => {
+      preloadedImages.length = 0;
+    };
+  }, [currentIndex, items]);
+
+  // Keep active thumbnail centered in bottom filmstrip
+  useEffect(() => {
+    const strip = filmstripRef.current;
+    if (!strip) return;
+    const activeEl = strip.querySelector<HTMLElement>(
+      `[data-filmstrip-idx="${currentIndex}"]`
+    );
+    if (activeEl) {
+      activeEl.scrollIntoView({
+        behavior: 'smooth',
+        inline: 'center',
+        block: 'nearest',
+      });
+    }
+  }, [currentIndex]);
+
+  // Runtime automatic fallback escalation: Direct -> HLS -> Transcode MP4
+  const triggerPlaybackFallback = useCallback(
+    (reason: string) => {
+      if (!isJellyfinVideo) {
+        setVideoError(
+          'Questo formato video locale non è supportato dai decoder nativi del browser.'
+        );
+        return;
+      }
+
+      if (effectiveEngine === 'direct' && resolvedStreamUrls?.hlsUrl) {
+        resumeTimeRef.current = videoRef.current?.currentTime || 0;
+        setFallbackEngine('hls');
+        setFallbackReason(reason);
+        setVideoError(null);
+        return;
+      }
+
+      if (effectiveEngine !== 'transcode' && resolvedStreamUrls?.transcodeUrl) {
+        resumeTimeRef.current = videoRef.current?.currentTime || 0;
+        setFallbackEngine('transcode');
+        setFallbackReason(reason);
+        setVideoError(null);
+        return;
+      }
+
+      setVideoError(
+        'Impossibile riprodurre questo video. Verifica che FFmpeg/transcodifica sia attiva sul server Jellyfin.'
+      );
+    },
+    [isJellyfinVideo, effectiveEngine, resolvedStreamUrls]
+  );
+
+  // Attach HLS.js or direct/transcode source to the <video> element
+  useEffect(() => {
+    if (!isVideo || isDemoVideo || !activeStreamUrl) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    // Clean up any previous Hls instance
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    const attemptAutoPlay = () => {
+      video.playbackRate = playbackRate;
+      video.muted = muted;
+      if (resumeTimeRef.current > 0.5) {
+        try {
+          video.currentTime = resumeTimeRef.current;
+        } catch {
+          // ignore if not yet seekable
+        }
+        resumeTimeRef.current = 0;
+      }
+      if (!isPlaying) return;
+      const p = video.play();
+      if (p !== undefined) {
+        p.catch(() => {
+          // Retry muted immediately if browser policy blocks unmuted autoplay
+          video.muted = true;
+          setMuted(true);
+          setAutoplayMutedNotice(true);
+          void video.play().catch(() => {
+            setIsPlaying(false);
+          });
+        });
+      }
+    };
+
+    const caps = getBrowserCodecCapabilities();
+
+    if (effectiveEngine === 'hls') {
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          maxBufferLength: 30,
+          backBufferLength: 20,
+          startPosition: resumeTimeRef.current > 0.5 ? resumeTimeRef.current : -1,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(activeStreamUrl);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          resumeTimeRef.current = 0;
+          attemptAutoPlay();
+        });
+
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+            return;
+          }
+          hls.destroy();
+          hlsRef.current = null;
+          triggerPlaybackFallback(
+            'Stream HLS non riuscito: passaggio automatico a transcode MP4'
+          );
+        });
+
+        return () => {
+          hls.destroy();
+          hlsRef.current = null;
+        };
+      }
+
+      if (caps.nativeHls) {
+        video.src = activeStreamUrl;
+        video.load();
+        attemptAutoPlay();
+        return;
+      }
+
+      // Browser supports neither hls.js MSE nor native HLS -> fall back to MP4 transcode
+      triggerPlaybackFallback(
+        'HLS non supportato dal browser: passaggio automatico a MP4'
+      );
+      return;
+    }
+
+    // Direct Play or Progressive Transcode MP4
+    video.src = activeStreamUrl;
+    video.load();
+    attemptAutoPlay();
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [isVideo, isDemoVideo, activeStreamUrl, effectiveEngine, triggerPlaybackFallback]);
+
+  // Sync play/pause, mute, and playbackRate without reloading the stream
+  useEffect(() => {
+    if (!isVideo || isDemoVideo) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    video.playbackRate = playbackRate;
+    video.muted = muted;
+
+    if (isPlaying) {
+      if (video.paused && video.readyState >= 1) {
+        void video.play().catch(() => {
+          video.muted = true;
+          setMuted(true);
+          setAutoplayMutedNotice(true);
+          void video.play().catch(() => setIsPlaying(false));
+        });
+      }
+    } else if (!video.paused) {
+      video.pause();
+    }
+  }, [isVideo, isDemoVideo, isPlaying, muted, playbackRate]);
+
+  // Continuous photo auto-advance timer
+  useEffect(() => {
+    if (!item || isVideo || !autoAdvance || !isPlaying || zoom > 1 || showInfo) {
+      return;
+    }
+
+    const totalMs = photoDurationSec * 1000;
+    let startTimestamp: number | null = null;
+    let rafId = 0;
+
+    const tick = (ts: number) => {
+      if (startTimestamp === null) {
+        startTimestamp = ts - photoProgressRef.current * totalMs;
+      }
+      const elapsed = ts - startTimestamp;
+      const ratio = Math.min(1, elapsed / totalMs);
+      photoProgressRef.current = ratio;
+      setPhotoProgress(ratio);
+
+      if (ratio >= 1) {
+        photoProgressRef.current = 0;
+        goNext();
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [item, isVideo, autoAdvance, isPlaying, zoom, showInfo, photoDurationSec, goNext]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        goNext();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        goPrev();
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        setIsPlaying((prev) => !prev);
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        setMuted((prev) => !prev);
+        setAutoplayMutedNotice(false);
+      } else if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        setShowInfo((prev) => !prev);
+      } else if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        if (item) onToggleFavorite(item);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        void toggleFullscreen();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [goNext, goPrev, item, onClose, onToggleFavorite]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && containerRef.current) {
+        await containerRef.current.requestFullscreen();
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Fullscreen may be restricted inside iframes
+    }
+  };
+
+  const handleVideoEnded = useCallback(() => {
+    if (autoAdvance && items.length > 1) {
+      goNext();
+    } else {
+      setIsPlaying(false);
+    }
+  }, [autoAdvance, goNext, items.length]);
+
+  const handleSeek = (nextSec: number) => {
+    setCurrentTime(nextSec);
+    if (isDemoVideo) {
+      setDemoSeekRequest((prev) => ({ time: nextSec, seq: (prev?.seq || 0) + 1 }));
+    } else if (videoRef.current) {
+      videoRef.current.currentTime = nextSec;
+    }
+  };
+
+  const cyclePlaybackRate = () => {
+    const idx = SPEED_OPTIONS.indexOf(playbackRate);
+    setPlaybackRate(SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length]);
+  };
+
+  const cyclePhotoDuration = () => {
+    const idx = PHOTO_DURATION_OPTIONS.indexOf(photoDurationSec);
+    onChangePhotoDuration(
+      PHOTO_DURATION_OPTIONS[(idx + 1) % PHOTO_DURATION_OPTIONS.length]
+    );
+  };
+
+  if (!item) return null;
+
+  const nextItem =
+    items.length > 1 ? items[(currentIndex + 1) % items.length] : null;
+  const nextVideoPreloadUrl =
+    nextItem &&
+    nextItem.kind === 'video' &&
+    nextItem.videoDirectUrl &&
+    !analyzeCodecCompatibility(nextItem).needsTranscode
+      ? nextItem.videoDirectUrl
+      : null;
+
+  const progressRatio = isVideo
+    ? duration > 0
+      ? Math.min(1, currentTime / duration)
+      : 0
+    : photoProgress;
+
+  const engineLabel = isDemoVideo
+    ? 'Demo Cinema 60fps'
+    : effectiveEngine === 'hls'
+    ? 'HLS Adattivo (H.264/AAC)'
+    : effectiveEngine === 'transcode'
+    ? 'Transcode MP4 (H.264/AAC)'
+    : 'Direct Play originale';
+
+  const engineShortLabel =
+    effectiveEngine === 'hls'
+      ? 'HLS'
+      : effectiveEngine === 'transcode'
+      ? 'MP4'
+      : 'Direct';
+
+  const engineExplanation =
+    fallbackReason ||
+    (preferredStreamMode !== 'auto'
+      ? `Modalità impostata manualmente (${engineShortLabel})`
+      : codecDecision.reason);
+
+  return (
+    <div
+      ref={containerRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Visualizzatore multimediale: ${item.title}`}
+      className="fixed inset-0 z-50 flex flex-col bg-[#050507] text-zinc-100 select-none"
+      onTouchStart={(e) => {
+        touchStartX.current = e.touches[0]?.clientX ?? null;
+      }}
+      onTouchEnd={(e) => {
+        if (touchStartX.current === null || zoom > 1) return;
+        const endX = e.changedTouches[0]?.clientX ?? touchStartX.current;
+        const delta = endX - touchStartX.current;
+        if (delta < -50) goNext();
+        if (delta > 50) goPrev();
+        touchStartX.current = null;
+      }}
+    >
+      {/* Top continuous progress hairline */}
+      <div className="h-[2px] w-full bg-white/10">
+        <div
+          className="h-full bg-[#2563EB] transition-[width] duration-75 ease-linear"
+          style={{ width: `${Math.round(progressRatio * 100)}%` }}
+        />
+      </div>
+
+      {/* Top Viewer Toolbar */}
+      <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#09090B]/90 px-4 py-3 backdrop-blur-md sm:px-6">
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate font-display text-base font-semibold text-white">
+            {item.title}
+          </h2>
+          <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400">
+            <span className="font-mono tabular-nums text-zinc-300">
+              {currentIndex + 1} / {items.length}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {isVideo
+                ? isJellyfinVideo
+                  ? `Video · ${engineShortLabel}`
+                  : 'Video in riproduzione'
+                : 'Foto'}
+            </span>
+            {formatResolutionLabel(item.width, item.height) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  {formatResolutionLabel(item.width, item.height)}
+                </span>
+              </>
+            )}
+            <span className="hidden sm:inline" aria-hidden="true">
+              ·
+            </span>
+            <span className="hidden sm:inline truncate">
+              {formatItalianDate(item.dateTaken)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleAutoAdvance}
+            title="Avanzamento automatico tra foto e video"
+            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              autoAdvance
+                ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                : 'border-white/10 bg-[#141418] text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">
+              {autoAdvance ? 'Sequenza attiva' : 'Sequenza off'}
+            </span>
+          </button>
+
+          {autoAdvance && (
+            <button
+              type="button"
+              onClick={cyclePhotoDuration}
+              title="Durata di permanenza sulle foto"
+              className="hidden h-10 items-center rounded-lg border border-white/10 bg-[#141418] px-2.5 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white md:inline-flex whitespace-nowrap shrink-0"
+            >
+              Foto {photoDurationSec}s
+            </button>
+          )}
+
+          {!isVideo && (
+            <div className="hidden items-center gap-1 sm:flex">
+              <button
+                type="button"
+                onClick={() =>
+                  setZoom((z) => (z >= 3 ? 1 : Number((z + 0.75).toFixed(2))))
+                }
+                aria-label="Ingrandisci foto"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                {zoom > 1 ? (
+                  <ZoomOut className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <ZoomIn className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onToggleFavorite(item)}
+            aria-label={
+              item.isFavorite ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti'
+            }
+            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors hover:bg-white/10 ${
+              item.isFavorite ? 'text-rose-400' : 'text-zinc-300 hover:text-white'
+            }`}
+          >
+            <Heart
+              className={`h-4 w-4 ${item.isFavorite ? 'fill-current' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowInfo((prev) => !prev)}
+            aria-label="Dettagli e metadati"
+            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+              showInfo
+                ? 'bg-white/15 text-white'
+                : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            <Info className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            aria-label={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'}
+            className="hidden h-10 w-10 items-center justify-center rounded-lg text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:flex"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi visualizzatore (ESC)"
+            className="flex h-10 w-10 items-center justify-center rounded-lg bg-white/10 text-zinc-100 transition-colors hover:bg-white/20"
+          >
+            <X className="h-5 w-5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Stage + Optional Inspector Drawer */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative flex flex-1 items-center justify-center overflow-hidden p-3 sm:p-6">
+          {items.length > 1 && (
+            <button
+              type="button"
+              onClick={goPrev}
+              aria-label="Elemento precedente"
+              className="absolute left-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB]"
+            >
+              <ChevronLeft className="h-6 w-6" aria-hidden="true" />
+            </button>
+          )}
+
+          {items.length > 1 && (
+            <button
+              type="button"
+              onClick={goNext}
+              aria-label="Elemento successivo"
+              className="absolute right-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB]"
+            >
+              <ChevronRight className="h-6 w-6" aria-hidden="true" />
+            </button>
+          )}
+
+          {isVideo ? (
+            isDemoVideo ? (
+              <DemoCinemaPlayer
+                item={item}
+                isPlaying={isPlaying}
+                muted={muted}
+                playbackRate={playbackRate}
+                seekRequest={demoSeekRequest}
+                onTimeUpdate={(t, dur) => {
+                  setCurrentTime(t);
+                  setDuration(dur);
+                }}
+                onEnded={handleVideoEnded}
+                onTogglePlay={() => setIsPlaying((p) => !p)}
+              />
+            ) : (
+              <div className="relative flex max-h-full max-w-full items-center justify-center">
+                {videoError ? (
+                  <div className="max-w-md rounded-xl border border-white/10 bg-[#111114] p-6 text-center">
+                    <Film className="mx-auto h-8 w-8 text-zinc-400" aria-hidden="true" />
+                    <p className="mt-3 text-sm text-zinc-200">{videoError}</p>
+                    <div className="mt-4 flex flex-wrap justify-center gap-2.5">
+                      {isJellyfinVideo && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVideoError(null);
+                            setFallbackEngine('transcode');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Forza Transcode MP4</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={goNext}
+                        className="rounded-lg border border-white/15 px-4 py-2 text-xs font-medium text-zinc-200 hover:text-white"
+                      >
+                        Vai al successivo
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <video
+                    ref={videoRef}
+                    poster={item.thumbnailUrl || undefined}
+                    playsInline
+                    autoPlay
+                    muted={muted}
+                    onClick={() => setIsPlaying((p) => !p)}
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (Number.isFinite(v.duration) && v.duration > 0) {
+                        setDuration(v.duration);
+                      }
+                    }}
+                    onTimeUpdate={(e) => {
+                      const v = e.currentTarget;
+                      setCurrentTime(v.currentTime);
+                      if (Number.isFinite(v.duration) && v.duration > 0) {
+                        setDuration(v.duration);
+                      }
+                    }}
+                    onEnded={handleVideoEnded}
+                    onError={() => {
+                      if (effectiveEngine !== 'hls') {
+                        triggerPlaybackFallback(
+                          'Errore di decodifica diretta: passaggio automatico a flusso compatibile'
+                        );
+                      }
+                    }}
+                    className="max-h-[76vh] max-w-[92vw] cursor-pointer rounded-lg bg-black object-contain shadow-2xl"
+                  />
+                )}
+
+                {autoplayMutedNotice && !videoError && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMuted(false);
+                      setAutoplayMutedNotice(false);
+                      if (videoRef.current) videoRef.current.muted = false;
+                    }}
+                    className="absolute right-4 top-4 inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-2 text-xs font-medium text-white backdrop-blur-md ring-1 ring-white/20 hover:bg-black"
+                  >
+                    <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Attiva audio</span>
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
+            <div
+              onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
+              className="relative flex max-h-full max-w-full items-center justify-center overflow-hidden"
+            >
+              <img
+                key={item.id}
+                src={item.fullUrl}
+                alt={item.title}
+                referrerPolicy="no-referrer"
+                onLoad={() => setImgLoaded(true)}
+                style={{ transform: `scale(${zoom})` }}
+                className={`max-h-[76vh] max-w-[92vw] rounded-lg object-contain shadow-2xl transition-all duration-200 ease-out ${
+                  zoom > 1 ? 'cursor-zoom-out' : 'cursor-zoom-in'
+                } ${imgLoaded ? 'opacity-100' : 'opacity-50'}`}
+              />
+            </div>
+          )}
+
+          {/* Hidden metadata pre-warmer for upcoming Direct Play video */}
+          {nextVideoPreloadUrl && (
+            <video
+              key={`preload-${nextItem?.id}`}
+              src={nextVideoPreloadUrl}
+              preload="metadata"
+              muted
+              className="hidden"
+              aria-hidden="true"
+            />
+          )}
+        </div>
+
+        {/* Slide-out EXIF, Codec & Stream Diagnostics Inspector */}
+        {showInfo && (
+          <aside className="w-80 shrink-0 overflow-y-auto border-l border-white/[0.08] bg-[#0D0D10] p-5">
+            <h3 className="font-display text-base font-semibold text-white">
+              Informazioni file
+            </h3>
+            {item.description && (
+              <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+                {item.description}
+              </p>
+            )}
+
+            {/* Stream & Audio Selector Controls for Jellyfin Videos */}
+            {isJellyfinVideo && (
+              <div className="mt-4 space-y-3 rounded-xl border border-white/[0.08] bg-[#141418] p-3.5">
+                <div>
+                  <span className="block text-[11px] font-medium text-zinc-400">
+                    Modalità riproduzione
+                  </span>
+                  <div className="mt-1.5 grid grid-cols-4 gap-1 rounded-lg bg-[#09090B] p-1">
+                    {STREAM_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          resumeTimeRef.current = videoRef.current?.currentTime || 0;
+                          onChangePreferredStreamMode(opt.id);
+                        }}
+                        className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
+                          preferredStreamMode === opt.id
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-zinc-400 hover:text-zinc-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {item.audioTracks && item.audioTracks.length > 1 && (
+                  <div>
+                    <label
+                      htmlFor="jf-audio-track"
+                      className="block text-[11px] font-medium text-zinc-400"
+                    >
+                      Traccia audio
+                    </label>
+                    <select
+                      id="jf-audio-track"
+                      value={activeAudioTrack?.index ?? ''}
+                      onChange={(e) => {
+                        resumeTimeRef.current = videoRef.current?.currentTime || 0;
+                        setSelectedAudioIndex(Number(e.target.value));
+                      }}
+                      className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"
+                    >
+                      {item.audioTracks.map((track) => (
+                        <option key={track.index} value={track.index}>
+                          {track.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {engineExplanation && (
+                  <p className="text-[11px] leading-relaxed text-zinc-400">
+                    {engineExplanation}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <dl className="mt-5 space-y-3.5 text-xs">
+              <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                <dt className="text-zinc-500">Tipo</dt>
+                <dd className="font-medium text-zinc-200">
+                  {isVideo ? 'Video' : 'Fotografia'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                <dt className="text-zinc-500">Data</dt>
+                <dd className="text-zinc-200">{formatItalianDate(item.dateTaken)}</dd>
+              </div>
+              <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                <dt className="text-zinc-500">Risoluzione</dt>
+                <dd className="font-mono tabular-nums text-zinc-200">
+                  {item.width} × {item.height}
+                </dd>
+              </div>
+              {item.location && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Luogo</dt>
+                  <dd className="text-right text-zinc-200">{item.location}</dd>
+                </div>
+              )}
+              {isVideo && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Motore attivo</dt>
+                  <dd className="text-right text-zinc-200">{engineLabel}</dd>
+                </div>
+              )}
+              {item.exif?.cameraMake && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Fotocamera</dt>
+                  <dd className="text-right text-zinc-200">
+                    {[item.exif.cameraMake, item.exif.cameraModel]
+                      .filter(Boolean)
+                      .join(' ')}
+                  </dd>
+                </div>
+              )}
+              {item.exif?.focalLength && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Esposizione</dt>
+                  <dd className="font-mono tabular-nums text-zinc-200">
+                    {[
+                      item.exif.focalLength,
+                      item.exif.aperture,
+                      item.exif.shutterSpeed,
+                      item.exif.iso ? `ISO ${item.exif.iso}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </dd>
+                </div>
+              )}
+              {item.exif?.videoCodec && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Codec Video</dt>
+                  <dd className="font-mono text-zinc-200">
+                    {item.exif.videoCodec}
+                    {item.exif.videoBitDepth ? ` ${item.exif.videoBitDepth}-bit` : ''}
+                    {item.exif.fps ? ` · ${item.exif.fps} fps` : ''}
+                  </dd>
+                </div>
+              )}
+              {(activeAudioTrack?.codec || item.exif?.audioCodec) && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Audio</dt>
+                  <dd className="font-mono text-zinc-200">
+                    {activeAudioTrack?.codec || item.exif?.audioCodec}
+                    {activeAudioTrack?.channels || item.exif?.audioChannels
+                      ? ` · ${activeAudioTrack?.channels || item.exif?.audioChannels}ch`
+                      : ''}
+                  </dd>
+                </div>
+              )}
+              {item.exif?.bitrateMbps && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Bitrate</dt>
+                  <dd className="font-mono tabular-nums text-zinc-200">
+                    {item.exif.bitrateMbps}
+                  </dd>
+                </div>
+              )}
+              {item.exif?.fileSizeMb && (
+                <div className="flex justify-between gap-4 border-b border-white/[0.06] pb-2.5">
+                  <dt className="text-zinc-500">Dimensione</dt>
+                  <dd className="font-mono tabular-nums text-zinc-200">
+                    {item.exif.fileSizeMb}
+                    {item.exif.container ? ` (${item.exif.container})` : ''}
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            <div className="mt-6 border-t border-white/[0.06] pt-4 text-[11px] text-zinc-500">
+              <p className="font-medium text-zinc-400">Scorciatoie tastiera</p>
+              <p className="mt-1.5 leading-relaxed">
+                ← / → Cambia elemento · Spazio Pausa/Play · M Audio · I Dettagli · F Schermo intero · H Preferito · ESC Chiudi
+              </p>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Bottom Transport Controls + Interactive Mixed Filmstrip */}
+      <div className="border-t border-white/[0.08] bg-[#09090B]/95 px-4 pb-3 pt-2.5 backdrop-blur-md sm:px-6">
+        <div className="relative mx-auto mb-2.5 flex max-w-4xl items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setIsPlaying((p) => !p)}
+            aria-label={isPlaying ? 'Pausa' : 'Riproduci'}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#09090B] transition-transform hover:scale-105"
+          >
+            {isPlaying ? (
+              <Pause className="h-4 w-4 fill-current" aria-hidden="true" />
+            ) : (
+              <Play className="ml-0.5 h-4 w-4 fill-current" aria-hidden="true" />
+            )}
+          </button>
+
+          {isVideo ? (
+            <>
+              <span className="w-11 shrink-0 font-mono text-xs tabular-nums text-zinc-300">
+                {formatDuration(currentTime)}
+              </span>
+
+              <div className="relative flex flex-1 items-center">
+                <div className="pointer-events-none absolute inset-x-0 h-1 rounded-full bg-white/15">
+                  <div
+                    className="h-full rounded-full bg-[#2563EB]"
+                    style={{
+                      width: `${
+                        duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0.1, duration)}
+                  step={0.05}
+                  value={Math.min(currentTime, duration || 0)}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                  aria-label="Posizione video"
+                  className="cinema-range relative z-10 w-full"
+                />
+              </div>
+
+              <span className="w-11 shrink-0 text-right font-mono text-xs tabular-nums text-zinc-400">
+                {formatDuration(duration)}
+              </span>
+
+              {/* Quick Stream Mode & Audio Switcher Popover for Jellyfin videos */}
+              {isJellyfinVideo && (
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowStreamMenu((v) => !v)}
+                    title="Seleziona modalità flusso (Auto / Direct / HLS / MP4) e traccia audio"
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs transition-colors whitespace-nowrap ${
+                      showStreamMenu
+                        ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                        : 'border-white/10 text-zinc-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {preferredStreamMode === 'auto'
+                        ? `Auto (${engineShortLabel})`
+                        : engineShortLabel}
+                    </span>
+                  </button>
+
+                  {showStreamMenu && (
+                    <div className="absolute bottom-11 right-0 z-30 w-64 rounded-xl border border-white/12 bg-[#141418] p-3.5 shadow-2xl">
+                      <p className="text-[11px] font-medium text-zinc-400">
+                        Motore di streaming
+                      </p>
+                      <div className="mt-2 grid grid-cols-2 gap-1.5">
+                        {STREAM_MODE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              resumeTimeRef.current =
+                                videoRef.current?.currentTime || 0;
+                              onChangePreferredStreamMode(opt.id);
+                              setShowStreamMenu(false);
+                            }}
+                            className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                              preferredStreamMode === opt.id
+                                ? 'bg-[#2563EB] text-white'
+                                : 'bg-[#09090B] text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.id === 'auto'
+                              ? 'Auto (Consigliato)'
+                              : opt.id === 'direct'
+                              ? 'Direct Play'
+                              : opt.id === 'hls'
+                              ? 'HLS Adattivo'
+                              : 'Transcode MP4'}
+                          </button>
+                        ))}
+                      </div>
+
+                      {item.audioTracks && item.audioTracks.length > 1 && (
+                        <div className="mt-3 border-t border-white/[0.08] pt-3">
+                          <label
+                            htmlFor="jf-quick-audio"
+                            className="block text-[11px] font-medium text-zinc-400"
+                          >
+                            Traccia audio
+                          </label>
+                          <select
+                            id="jf-quick-audio"
+                            value={activeAudioTrack?.index ?? ''}
+                            onChange={(e) => {
+                              resumeTimeRef.current =
+                                videoRef.current?.currentTime || 0;
+                              setSelectedAudioIndex(Number(e.target.value));
+                              setShowStreamMenu(false);
+                            }}
+                            className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"
+                          >
+                            {item.audioTracks.map((track) => (
+                              <option key={track.index} value={track.index}>
+                                {track.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {engineExplanation && (
+                        <p className="mt-2.5 text-[11px] leading-snug text-zinc-400">
+                          {engineExplanation}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={cyclePlaybackRate}
+                title="Velocità di riproduzione"
+                className="rounded-md border border-white/10 px-2 py-1 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white shrink-0"
+              >
+                {playbackRate}x
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMuted((m) => !m);
+                  setAutoplayMutedNotice(false);
+                }}
+                aria-label={muted ? 'Riattiva audio' : 'Disattiva audio'}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                {muted ? (
+                  <VolumeX className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </>
+          ) : (
+            <div className="flex flex-1 items-center justify-between gap-4 text-xs text-zinc-400">
+              <span>
+                {autoAdvance
+                  ? isPlaying
+                    ? `Foto in vista · passaggio automatico al prossimo elemento tra ${Math.max(
+                        1,
+                        Math.ceil(photoDurationSec * (1 - photoProgress))
+                      )}s`
+                    : 'Sequenza in pausa · premi Spazio per riprendere'
+                  : 'Navigazione manuale · usa le frecce ← / → per foto e video consecutivi'}
+              </span>
+              {nextItem && (
+                <span className="hidden sm:inline truncate text-zinc-500">
+                  Prossimo: {nextItem.kind === 'video' ? 'Video' : 'Foto'} —{' '}
+                  {nextItem.title}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Continuous Mixed Filmstrip */}
+        <div
+          ref={filmstripRef}
+          className="mx-auto flex max-w-5xl items-center gap-2 overflow-x-auto pb-1 pt-0.5"
+        >
+          {items.map((entry, idx) => {
+            const active = idx === currentIndex;
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                data-filmstrip-idx={idx}
+                onClick={() => onChangeIndex(idx)}
+                aria-label={`Vai a ${entry.title}`}
+                className={`relative h-12 w-16 shrink-0 overflow-hidden rounded-md transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
+                  active
+                    ? 'ring-2 ring-[#2563EB] opacity-100 scale-105'
+                    : 'opacity-50 hover:opacity-90'
+                }`}
+              >
+                {entry.thumbnailUrl ? (
+                  <img
+                    src={entry.thumbnailUrl}
+                    alt={entry.title}
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-[#18181B]">
+                    <Film className="h-4 w-4 text-zinc-500" aria-hidden="true" />
+                  </div>
+                )}
+                {entry.kind === 'video' && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white"
+                  >
+                    <Play className="ml-0.5 h-2.5 w-2.5 fill-current" />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
