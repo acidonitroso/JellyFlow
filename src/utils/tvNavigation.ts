@@ -79,6 +79,19 @@ export function isBackKeyEvent(e: KeyboardEvent): boolean {
 }
 
 /**
+ * Detects Enter / OK / Android TV DPAD_CENTER (keyCode 23).
+ */
+export function isOkKeyEvent(e: KeyboardEvent): boolean {
+  return (
+    e.key === 'Enter' ||
+    e.key === 'Select' ||
+    e.key === 'Accept' ||
+    e.keyCode === 13 ||
+    e.keyCode === 23
+  );
+}
+
+/**
  * Maps Android TV & LG webOS hardware media remote keys.
  */
 export function getMediaRemoteAction(
@@ -133,8 +146,10 @@ function findBestCandidate(
   const fromCx = from.left + from.width / 2;
   const fromCy = from.top + from.height / 2;
 
-  let bestEl: HTMLElement | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
+  let bestAlignedEl: HTMLElement | null = null;
+  let bestAlignedScore = Number.POSITIVE_INFINITY;
+  let bestFallbackEl: HTMLElement | null = null;
+  let bestFallbackScore = Number.POSITIVE_INFINITY;
 
   for (const el of candidates) {
     if (el === active) continue;
@@ -171,17 +186,33 @@ function findBestCandidate(
       overlaps = r.right > from.left + 4 && r.left < from.right - 4;
     }
 
-    // Strongly favor candidates aligned along the requested navigation lane
-    const lateralWeight = overlaps ? 0.8 : 2.6;
-    const score = primaryDist + secondaryDist * lateralWeight;
-
-    if (score < bestScore) {
-      bestScore = score;
-      bestEl = el;
+    // For horizontal movement (left/right), strictly prefer targets on the SAME horizontal row
+    // so wide elements on adjacent rows (like a full-width video scrubber) never hijack Left/Right navigation.
+    if (direction === 'left' || direction === 'right') {
+      if (overlaps) {
+        const score = primaryDist + secondaryDist * 0.8;
+        if (score < bestAlignedScore) {
+          bestAlignedScore = score;
+          bestAlignedEl = el;
+        }
+      } else {
+        const score = primaryDist + secondaryDist * 2.8;
+        if (score < bestFallbackScore) {
+          bestFallbackScore = score;
+          bestFallbackEl = el;
+        }
+      }
+    } else {
+      const lateralWeight = overlaps ? 0.8 : 2.6;
+      const score = primaryDist + secondaryDist * lateralWeight;
+      if (score < bestFallbackScore) {
+        bestFallbackScore = score;
+        bestFallbackEl = el;
+      }
     }
   }
 
-  return bestEl;
+  return bestAlignedEl ?? bestFallbackEl;
 }
 
 /**
@@ -201,7 +232,12 @@ export function moveSpatialFocus(
     const first =
       candidates.find((el) => el.dataset.tvPrimary === 'true') || candidates[0];
     first.focus({ preventScroll: true });
-    first.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    if (
+      !first.closest('[data-tv-sticky-header="true"]') &&
+      !first.closest('[data-tv-no-scroll="true"]')
+    ) {
+      first.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
     return true;
   }
 
@@ -250,7 +286,17 @@ export function moveSpatialFocus(
   if (!bestEl) return false;
 
   bestEl.focus({ preventScroll: true });
-  if (!bestEl.closest('[data-tv-sticky-header="true"]')) {
+  const hScrollContainer = bestEl.closest<HTMLElement>('[data-tv-hscroll="true"]');
+  if (hScrollContainer) {
+    const targetLeft = Math.max(
+      0,
+      bestEl.offsetLeft - (hScrollContainer.clientWidth - bestEl.offsetWidth) / 2
+    );
+    hScrollContainer.scrollTo({ left: targetLeft, behavior: 'smooth' });
+  } else if (
+    !bestEl.closest('[data-tv-sticky-header="true"]') &&
+    !bestEl.closest('[data-tv-no-scroll="true"]')
+  ) {
     const blockMode = direction === 'up' || direction === 'down' ? 'center' : 'nearest';
     bestEl.scrollIntoView({ behavior: 'smooth', block: blockMode, inline: 'nearest' });
   }

@@ -11,6 +11,9 @@ interface DemoCinemaPlayerProps {
   onEnded: () => void;
   onTogglePlay: () => void;
   expanded?: boolean;
+  immersive?: boolean;
+  hideCursor?: boolean;
+  restartSeq?: number;
 }
 
 /**
@@ -28,6 +31,9 @@ export function DemoCinemaPlayer({
   onEnded,
   onTogglePlay,
   expanded = false,
+  immersive = false,
+  hideCursor = false,
+  restartSeq = 0,
 }: DemoCinemaPlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -47,7 +53,7 @@ export function DemoCinemaPlayer({
 
   const duration = item.durationSec || 12;
 
-  // Reset timeline when item changes
+  // Reset timeline when item changes or when an explicit restart is requested
   useEffect(() => {
     timeRef.current = 0;
     endedRef.current = false;
@@ -63,7 +69,7 @@ export function DemoCinemaPlayer({
     return () => {
       imgRef.current = null;
     };
-  }, [item.id, item.fullUrl, duration]);
+  }, [item.id, item.fullUrl, duration, restartSeq]);
 
   // Apply external seek requests from the timeline scrubber
   useEffect(() => {
@@ -228,13 +234,23 @@ export function DemoCinemaPlayer({
   return (
     <div
       onClick={onTogglePlay}
-      className="relative flex max-h-full max-w-full cursor-pointer items-center justify-center overflow-hidden rounded-lg bg-black shadow-2xl"
+      className={`relative flex items-center justify-center overflow-hidden bg-black ${
+        immersive
+          ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
+          : 'max-h-full max-w-full rounded-lg shadow-2xl'
+      } ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
     >
       <canvas
         ref={canvasRef}
         width={1280}
         height={720}
-        className={`${expanded ? 'max-h-[calc(100vh-104px)] max-w-[94vw]' : 'max-h-[76vh] max-w-[92vw]'} object-contain`}
+        className={`${
+          immersive
+            ? 'h-screen w-screen max-h-screen max-w-screen'
+            : expanded
+            ? 'max-h-[calc(100vh-104px)] max-w-[94vw]'
+            : 'max-h-[76vh] max-w-[92vw]'
+        } object-contain`}
         aria-label={`Riproduzione video: ${item.title}`}
       />
     </div>

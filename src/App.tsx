@@ -34,6 +34,7 @@ import type {
   MediaAlbum,
   MediaItem,
   NavSection,
+  PlaybackOrderMode,
   PlaybackStreamMode,
   SortMode,
 } from './types/media';
@@ -57,6 +58,7 @@ interface StoredPrefs {
   density: GridDensity;
   preferredStreamMode: PlaybackStreamMode;
   showFilmstrip: boolean;
+  playbackOrderMode: PlaybackOrderMode;
 }
 
 function loadPrefs(): StoredPrefs {
@@ -69,12 +71,19 @@ function loadPrefs(): StoredPrefs {
     density: 'standard',
     preferredStreamMode: 'auto',
     showFilmstrip: true,
+    playbackOrderMode: 'repeat-all',
   };
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<StoredPrefs>;
-    return { ...defaults, ...parsed };
+    const validOrder: PlaybackOrderMode =
+      parsed.playbackOrderMode === 'repeat-all' ||
+      parsed.playbackOrderMode === 'repeat-one' ||
+      parsed.playbackOrderMode === 'shuffle'
+        ? parsed.playbackOrderMode
+        : defaults.playbackOrderMode;
+    return { ...defaults, ...parsed, playbackOrderMode: validOrder };
   } catch {
     return defaults;
   }
@@ -96,6 +105,9 @@ export default function App() {
     initialPrefs.preferredStreamMode
   );
   const [showFilmstrip, setShowFilmstrip] = useState(initialPrefs.showFilmstrip);
+  const [playbackOrderMode, setPlaybackOrderMode] = useState<PlaybackOrderMode>(
+    initialPrefs.playbackOrderMode
+  );
 
   // Jellyfin active session (accessToken held strictly in memory)
   const [session, setSession] = useState<JellyfinSession | null>(null);
@@ -138,6 +150,7 @@ export default function App() {
         density,
         preferredStreamMode,
         showFilmstrip,
+        playbackOrderMode,
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
     } catch {
@@ -152,6 +165,7 @@ export default function App() {
     density,
     preferredStreamMode,
     showFilmstrip,
+    playbackOrderMode,
   ]);
 
   const localItemsRef = useRef<MediaItem[]>([]);
@@ -888,12 +902,14 @@ export default function App() {
           photoDurationSec={photoDurationSec}
           preferredStreamMode={preferredStreamMode}
           showFilmstrip={showFilmstrip}
+          playbackOrderMode={playbackOrderMode}
           onChangeIndex={(nextIdx) => setViewerIndex(nextIdx)}
           onClose={() => setViewerIndex(null)}
           onToggleAutoAdvance={() => setAutoAdvance((prev) => !prev)}
           onChangePhotoDuration={(sec) => setPhotoDurationSec(sec)}
           onChangePreferredStreamMode={(mode) => setPreferredStreamMode(mode)}
           onToggleFilmstrip={() => setShowFilmstrip((prev) => !prev)}
+          onChangePlaybackOrderMode={(mode) => setPlaybackOrderMode(mode)}
           onToggleFavorite={(item) => void handleToggleFavorite(item)}
         />
       )}

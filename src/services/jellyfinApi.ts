@@ -433,11 +433,12 @@ export function buildJellyfinVideoStreamUrls(
   itemId: string,
   mediaSourceId?: string,
   audioStreamIndex?: number,
-  transcodeStartSec = 0
+  transcodeStartSec = 0,
+  sessionNonce = 0
 ): VideoStreamUrlSet {
   const deviceId = getOrCreateDeviceId();
   const safeStartSec = Math.max(0, Math.floor(transcodeStartSec));
-  const playSessionId = `jf-${itemId.slice(0, 8)}-${audioStreamIndex ?? 'def'}-${safeStartSec}`;
+  const playSessionId = `jf-${itemId.slice(0, 8)}-${audioStreamIndex ?? 'def'}-${safeStartSec}-${sessionNonce}`;
   const sourceParam = mediaSourceId
     ? `&MediaSourceId=${encodeURIComponent(mediaSourceId)}`
     : `&MediaSourceId=${encodeURIComponent(itemId)}`;

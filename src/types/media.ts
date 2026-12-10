@@ -6,6 +6,8 @@ export type ConnectionMode = 'direct' | 'proxy';
 
 export type PlaybackStreamMode = 'auto' | 'direct' | 'hls' | 'transcode';
 
+export type PlaybackOrderMode = 'repeat-all' | 'repeat-one' | 'shuffle';
+
 export interface AudioTrackInfo {
   index: number;
   title: string;

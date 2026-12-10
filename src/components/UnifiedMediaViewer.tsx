@@ -9,13 +9,16 @@ import {
   Heart,
   Images,
   Info,
+  ListVideo,
   Loader2,
   Maximize2,
   Minimize2,
   Pause,
   Play,
   Repeat,
+  Repeat1,
   RotateCcw,
+  Shuffle,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -27,6 +30,7 @@ import { buildJellyfinVideoStreamUrls } from '../services/jellyfinApi';
 import type {
   JellyfinSession,
   MediaItem,
+  PlaybackOrderMode,
   PlaybackStreamMode,
 } from '../types/media';
 import {
@@ -41,6 +45,7 @@ import {
 import {
   getMediaRemoteAction,
   isBackKeyEvent,
+  isOkKeyEvent,
   moveSpatialFocus,
 } from '../utils/tvNavigation';
 import { DemoCinemaPlayer } from './DemoCinemaPlayer';
@@ -53,12 +58,14 @@ interface UnifiedMediaViewerProps {
   photoDurationSec: number;
   preferredStreamMode: PlaybackStreamMode;
   showFilmstrip: boolean;
+  playbackOrderMode: PlaybackOrderMode;
   onChangeIndex: (nextIndex: number) => void;
   onClose: () => void;
   onToggleAutoAdvance: () => void;
   onChangePhotoDuration: (sec: number) => void;
   onChangePreferredStreamMode: (mode: PlaybackStreamMode) => void;
   onToggleFilmstrip: () => void;
+  onChangePlaybackOrderMode: (mode: PlaybackOrderMode) => void;
   onToggleFavorite: (item: MediaItem) => void;
 }
 
@@ -66,12 +73,48 @@ type ActiveEngine = 'direct' | 'hls' | 'transcode';
 
 const SPEED_OPTIONS = [0.5, 1, 1.5, 2];
 const PHOTO_DURATION_OPTIONS = [3, 5, 8];
+const PLAYBACK_ORDER_CYCLE: PlaybackOrderMode[] = [
+  'repeat-all',
+  'repeat-one',
+  'shuffle',
+];
+const PLAYBACK_ORDER_META: Record<
+  PlaybackOrderMode,
+  { label: string; title: string }
+> = {
+  'repeat-all': {
+    label: 'Ripeti album',
+    title: 'Ripetizione di tutto l’album (R)',
+  },
+  'repeat-one': {
+    label: 'Ripeti singolo',
+    title: 'Ripetizione del singolo contenuto (R)',
+  },
+  shuffle: {
+    label: 'Casuale',
+    title: 'Riproduzione casuale dell’album (R)',
+  },
+};
 const STREAM_MODE_OPTIONS: Array<{ id: PlaybackStreamMode; label: string }> = [
   { id: 'auto', label: 'Auto' },
   { id: 'direct', label: 'Direct' },
   { id: 'hls', label: 'HLS' },
   { id: 'transcode', label: 'MP4' },
 ];
+
+function buildShuffledBag(total: number, excludeIdx: number): number[] {
+  const pool: number[] = [];
+  for (let i = 0; i < total; i++) {
+    if (i !== excludeIdx) pool.push(i);
+  }
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  return pool;
+}
 
 export function UnifiedMediaViewer({
   items,
@@ -81,12 +124,14 @@ export function UnifiedMediaViewer({
   photoDurationSec,
   preferredStreamMode,
   showFilmstrip,
+  playbackOrderMode,
   onChangeIndex,
   onClose,
   onToggleAutoAdvance,
   onChangePhotoDuration,
   onChangePreferredStreamMode,
   onToggleFilmstrip,
+  onChangePlaybackOrderMode,
   onToggleFavorite,
 }: UnifiedMediaViewerProps) {
   const item = items[currentIndex];
@@ -100,12 +145,35 @@ export function UnifiedMediaViewer({
   const hlsRef = useRef<Hls | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const resumeTimeRef = useRef<number>(0);
+  const forceStartZeroRef = useRef<boolean>(true);
   const bottomPeekTimerRef = useRef<number | null>(null);
   const seekingUntilRef = useRef<number>(0);
   const pendingSeekRef = useRef<{ target: number; ts: number } | null>(null);
   const transcodeSeekTimerRef = useRef<number | null>(null);
   const seekBadgeTimerRef = useRef<number | null>(null);
   const seekVerifyTimerRef = useRef<number | null>(null);
+  const fsHideTimerRef = useRef<number | null>(null);
+  const fsJustEnteredUntilRef = useRef<number>(0);
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const shuffleHistoryRef = useRef<number[]>([]);
+  const shuffleBagRef = useRef<number[]>([]);
+
+  // Monotonic per-visit counter so returning to a previously finished video always creates a fresh <video> & Jellyfin session from 0:00
+  const visitTrackerRef = useRef<{ key: string; seq: number }>({
+    key: `${currentIndex}:${item?.id ?? ''}`,
+    seq: 1,
+  });
+  const currentVisitKey = `${currentIndex}:${item?.id ?? ''}`;
+  if (visitTrackerRef.current.key !== currentVisitKey) {
+    visitTrackerRef.current = {
+      key: currentVisitKey,
+      seq: visitTrackerRef.current.seq + 1,
+    };
+    resumeTimeRef.current = 0;
+    forceStartZeroRef.current = true;
+  }
+  const [manualRestartSeq, setManualRestartSeq] = useState(0);
+  const visitNonce = visitTrackerRef.current.seq + manualRestartSeq * 10000;
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [muted, setMuted] = useState(false);
@@ -113,6 +181,7 @@ export function UnifiedMediaViewer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(item?.durationSec || 0);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [nextShuffleIndex, setNextShuffleIndex] = useState<number | null>(null);
 
   // Scoped strictly to item.id so previous item state never bleeds into Render #1 of next item
   const [fallbackState, setFallbackState] = useState<{
@@ -147,27 +216,106 @@ export function UnifiedMediaViewer({
   const [zoom, setZoom] = useState(1);
   const [imgLoaded, setImgLoaded] = useState(false);
 
-  // Chrome & inspector state
+  // Chrome, fullscreen & inspector state
   const [showInfo, setShowInfo] = useState(false);
   const [showStreamMenu, setShowStreamMenu] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+  const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
+  const [fsChromeVisible, setFsChromeVisible] = useState(true);
   const [isPointerInBottomZone, setIsPointerInBottomZone] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isBottomPeeking, setIsBottomPeeking] = useState(false);
+  const [isRemoteSeekArmed, setIsRemoteSeekArmed] = useState(false);
 
-  const bottomDockVisible =
-    isPointerInBottomZone || showStreamMenu || isScrubbing || isBottomPeeking;
+  const showInfoRef = useRef(showInfo);
+  const showStreamMenuRef = useRef(showStreamMenu);
+  const isScrubbingRef = useRef(isScrubbing);
+  const isFullscreenRef = useRef(isFullscreen);
+  const isRemoteSeekArmedRef = useRef(isRemoteSeekArmed);
+  showInfoRef.current = showInfo;
+  showStreamMenuRef.current = showStreamMenu;
+  isScrubbingRef.current = isScrubbing;
+  isFullscreenRef.current = isFullscreen;
+  isRemoteSeekArmedRef.current = isRemoteSeekArmed;
 
-  const peekBottomDock = useCallback((durationMs = 2000) => {
-    setIsBottomPeeking(true);
-    if (bottomPeekTimerRef.current !== null) {
-      window.clearTimeout(bottomPeekTimerRef.current);
+  const chromeVisible = !isFullscreen || fsChromeVisible;
+  const hideCursor = isFullscreen && !fsChromeVisible;
+  const bottomDockVisible = isFullscreen
+    ? fsChromeVisible
+    : isPointerInBottomZone ||
+      showStreamMenu ||
+      isScrubbing ||
+      isBottomPeeking ||
+      isRemoteSeekArmed;
+
+  const clearFsHideTimer = useCallback(() => {
+    if (fsHideTimerRef.current !== null) {
+      window.clearTimeout(fsHideTimerRef.current);
+      fsHideTimerRef.current = null;
     }
-    bottomPeekTimerRef.current = window.setTimeout(() => {
-      setIsBottomPeeking(false);
-      bottomPeekTimerRef.current = null;
-    }, durationMs);
   }, []);
+
+  const scheduleFsHide = useCallback(
+    (delayMs = 2800) => {
+      clearFsHideTimer();
+      if (!isFullscreenRef.current) return;
+      if (showInfoRef.current || showStreamMenuRef.current || isScrubbingRef.current) {
+        return;
+      }
+      fsHideTimerRef.current = window.setTimeout(() => {
+        fsHideTimerRef.current = null;
+        if (
+          !isFullscreenRef.current ||
+          showInfoRef.current ||
+          showStreamMenuRef.current ||
+          isScrubbingRef.current
+        ) {
+          return;
+        }
+        setFsChromeVisible(false);
+        setIsPointerInBottomZone(false);
+        setIsBottomPeeking(false);
+        const activeEl =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (
+          activeEl &&
+          (topToolbarRef.current?.contains(activeEl) ||
+            bottomDockRef.current?.contains(activeEl))
+        ) {
+          activeEl.blur();
+        }
+      }, delayMs);
+    },
+    [clearFsHideTimer]
+  );
+
+  const wakeFsChrome = useCallback(
+    (delayMs = 2800) => {
+      if (!isFullscreenRef.current) return;
+      setFsChromeVisible(true);
+      scheduleFsHide(delayMs);
+    },
+    [scheduleFsHide]
+  );
+
+  const peekBottomDock = useCallback(
+    (durationMs = 2000) => {
+      if (isFullscreenRef.current) {
+        wakeFsChrome(Math.max(durationMs, 2800));
+        return;
+      }
+      setIsBottomPeeking(true);
+      if (bottomPeekTimerRef.current !== null) {
+        window.clearTimeout(bottomPeekTimerRef.current);
+      }
+      bottomPeekTimerRef.current = window.setTimeout(() => {
+        setIsBottomPeeking(false);
+        bottomPeekTimerRef.current = null;
+      }, durationMs);
+    },
+    [wakeFsChrome]
+  );
 
   useEffect(() => {
     return () => {
@@ -183,8 +331,48 @@ export function UnifiedMediaViewer({
       if (seekVerifyTimerRef.current !== null) {
         window.clearTimeout(seekVerifyTimerRef.current);
       }
+      clearFsHideTimer();
     };
-  }, []);
+  }, [clearFsHideTimer]);
+
+  // Immediately hide all surrounding chrome when entering fullscreen; restore cleanly on exit
+  useEffect(() => {
+    clearFsHideTimer();
+    if (isFullscreen) {
+      fsJustEnteredUntilRef.current = Date.now() + 450;
+      lastPointerPosRef.current = null;
+      setFsChromeVisible(false);
+      setIsPointerInBottomZone(false);
+      setIsBottomPeeking(false);
+      setIsRemoteSeekArmed(false);
+      setShowStreamMenu(false);
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+    } else {
+      setFsChromeVisible(true);
+    }
+  }, [isFullscreen, clearFsHideTimer]);
+
+  // Keep fullscreen chrome visible while inspector, stream popover, scrubbing, or remote seek is active
+  useEffect(() => {
+    if (!isFullscreen) return;
+    if (showInfo || showStreamMenu || isScrubbing || isRemoteSeekArmed) {
+      clearFsHideTimer();
+      setFsChromeVisible(true);
+    } else if (fsChromeVisible) {
+      scheduleFsHide(2800);
+    }
+  }, [
+    isFullscreen,
+    showInfo,
+    showStreamMenu,
+    isScrubbing,
+    isRemoteSeekArmed,
+    fsChromeVisible,
+    clearFsHideTimer,
+    scheduleFsHide,
+  ]);
 
   useEffect(() => {
     if (!isScrubbing) return;
@@ -199,6 +387,7 @@ export function UnifiedMediaViewer({
 
   const handleStageMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      if (isFullscreenRef.current) return;
       const rect = e.currentTarget.getBoundingClientRect();
       const distanceFromBottom = rect.bottom - e.clientY;
       const threshold = bottomDockVisible
@@ -215,6 +404,27 @@ export function UnifiedMediaViewer({
   const handleStageMouseLeave = useCallback(() => {
     setIsPointerInBottomZone(false);
   }, []);
+
+  const handleContainerMouseMove = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!isFullscreenRef.current) return;
+      const pos = { x: e.clientX, y: e.clientY };
+      if (Date.now() < fsJustEnteredUntilRef.current) {
+        lastPointerPosRef.current = pos;
+        return;
+      }
+      const prev = lastPointerPosRef.current;
+      lastPointerPosRef.current = pos;
+      if (!prev) {
+        wakeFsChrome(2800);
+        return;
+      }
+      if (Math.hypot(pos.x - prev.x, pos.y - prev.y) >= 4) {
+        wakeFsChrome(2800);
+      }
+    },
+    [wakeFsChrome]
+  );
 
   // Touch swipe tracking
   const touchStartX = useRef<number | null>(null);
@@ -291,7 +501,7 @@ export function UnifiedMediaViewer({
       ? transcodeOffsetState.offsetSec
       : 0;
 
-  // Build resolved stream URLs (only applies StartTimeTicks offset when in progressive transcode mode)
+  // Build resolved stream URLs (uses unique visitNonce so Jellyfin never reuses an ended session)
   const resolvedStreamUrls = useMemo(() => {
     if (!item || !isVideo || isDemoVideo) return null;
     if (isJellyfinVideo && session) {
@@ -300,7 +510,8 @@ export function UnifiedMediaViewer({
         item.id,
         item.mediaSourceId,
         activeAudioTrack?.index,
-        transcodeOffsetSec
+        transcodeOffsetSec,
+        visitNonce
       );
     }
     return {
@@ -316,6 +527,7 @@ export function UnifiedMediaViewer({
     session,
     activeAudioTrack?.index,
     transcodeOffsetSec,
+    visitNonce,
   ]);
 
   const activeStreamUrl = useMemo(() => {
@@ -329,17 +541,28 @@ export function UnifiedMediaViewer({
     return resolvedStreamUrls.directUrl || resolvedStreamUrls.transcodeUrl;
   }, [resolvedStreamUrls, effectiveEngine]);
 
-  const goNext = useCallback(() => {
-    if (items.length <= 1) return;
-    onChangeIndex((currentIndex + 1) % items.length);
-  }, [currentIndex, items.length, onChangeIndex]);
+  // Keep shuffle bag synchronized with album items and current index
+  useEffect(() => {
+    if (playbackOrderMode !== 'shuffle' || items.length <= 1) {
+      setNextShuffleIndex(null);
+      return;
+    }
+    shuffleBagRef.current = shuffleBagRef.current.filter(
+      (idx) => idx >= 0 && idx < items.length && idx !== currentIndex
+    );
+    if (shuffleBagRef.current.length === 0) {
+      shuffleBagRef.current = buildShuffledBag(items.length, currentIndex);
+    }
+    setNextShuffleIndex(shuffleBagRef.current[0] ?? null);
+  }, [playbackOrderMode, items.length, currentIndex]);
 
-  const goPrev = useCallback(() => {
-    if (items.length <= 1) return;
-    onChangeIndex((currentIndex - 1 + items.length) % items.length);
-  }, [currentIndex, items.length, onChangeIndex]);
+  // Reset shuffle history if album list length changes significantly
+  useEffect(() => {
+    shuffleHistoryRef.current = [];
+    shuffleBagRef.current = [];
+  }, [items]);
 
-  // Helper that safely starts playback without mistaking AbortError for pause
+  // Helper that safely starts playback from 0:00 (or explicit resume point) without mistaking AbortError for pause
   const safePlayVideo = useCallback((video: HTMLVideoElement) => {
     if (!isPlayingRef.current) return;
     video.playbackRate = playbackRateRef.current;
@@ -352,6 +575,16 @@ export function UnifiedMediaViewer({
         // ignore if not seekable yet
       }
       resumeTimeRef.current = 0;
+      forceStartZeroRef.current = false;
+    } else if (forceStartZeroRef.current && video.readyState >= 1) {
+      if (video.currentTime > 0.25) {
+        try {
+          video.currentTime = 0;
+        } catch {
+          // ignore if not seekable yet
+        }
+      }
+      forceStartZeroRef.current = false;
     }
 
     const playPromise = video.play();
@@ -376,9 +609,98 @@ export function UnifiedMediaViewer({
     }
   }, []);
 
+  const restartCurrentItem = useCallback(() => {
+    resumeTimeRef.current = 0;
+    forceStartZeroRef.current = true;
+    pendingSeekRef.current = null;
+    seekingUntilRef.current = 0;
+    setCurrentTime(0);
+    setPhotoProgress(0);
+    photoProgressRef.current = 0;
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+
+    if (!isVideo) return;
+
+    if (isDemoVideo) {
+      setDemoSeekRequest((prev) => ({ time: 0, seq: (prev?.seq || 0) + 1 }));
+      return;
+    }
+
+    if (effectiveEngine === 'transcode' && transcodeOffsetSec > 0) {
+      setTranscodeOffsetState(null);
+      setManualRestartSeq((s) => s + 1);
+      return;
+    }
+
+    const video = videoRef.current;
+    if (video && !video.error && video.readyState >= 1) {
+      try {
+        video.currentTime = 0;
+      } catch {
+        // fallback to full reload below if direct seek fails
+        setManualRestartSeq((s) => s + 1);
+        return;
+      }
+      safePlayVideo(video);
+      return;
+    }
+
+    setManualRestartSeq((s) => s + 1);
+  }, [isVideo, isDemoVideo, effectiveEngine, transcodeOffsetSec, safePlayVideo]);
+
+  const goNext = useCallback(() => {
+    if (items.length <= 1) {
+      restartCurrentItem();
+      return;
+    }
+    if (playbackOrderMode === 'shuffle') {
+      shuffleHistoryRef.current.push(currentIndex);
+      if (shuffleHistoryRef.current.length > 200) {
+        shuffleHistoryRef.current.shift();
+      }
+      shuffleBagRef.current = shuffleBagRef.current.filter(
+        (idx) => idx >= 0 && idx < items.length && idx !== currentIndex
+      );
+      if (shuffleBagRef.current.length === 0) {
+        shuffleBagRef.current = buildShuffledBag(items.length, currentIndex);
+      }
+      const nextIdx = shuffleBagRef.current.shift();
+      if (typeof nextIdx === 'number') {
+        onChangeIndex(nextIdx);
+        return;
+      }
+    }
+    onChangeIndex((currentIndex + 1) % items.length);
+  }, [currentIndex, items.length, onChangeIndex, playbackOrderMode, restartCurrentItem]);
+
+  const goPrev = useCallback(() => {
+    if (items.length <= 1) {
+      restartCurrentItem();
+      return;
+    }
+    if (playbackOrderMode === 'shuffle') {
+      while (shuffleHistoryRef.current.length > 0) {
+        const prevIdx = shuffleHistoryRef.current.pop();
+        if (
+          typeof prevIdx === 'number' &&
+          prevIdx >= 0 &&
+          prevIdx < items.length &&
+          prevIdx !== currentIndex
+        ) {
+          shuffleBagRef.current.unshift(currentIndex);
+          onChangeIndex(prevIdx);
+          return;
+        }
+      }
+    }
+    onChangeIndex((currentIndex - 1 + items.length) % items.length);
+  }, [currentIndex, items.length, onChangeIndex, playbackOrderMode, restartCurrentItem]);
+
   // Reset per-item states cleanly when switching item
   useEffect(() => {
     resumeTimeRef.current = 0;
+    forceStartZeroRef.current = true;
     pendingSeekRef.current = null;
     seekingUntilRef.current = 0;
     if (transcodeSeekTimerRef.current !== null) {
@@ -403,7 +725,8 @@ export function UnifiedMediaViewer({
     setIsPlaying(true);
     setIsBuffering(Boolean(item?.kind === 'video' && item?.origin !== 'demo'));
     setShowStreamMenu(false);
-  }, [item?.id, item?.durationSec, item?.kind, item?.origin]);
+    setIsRemoteSeekArmed(false);
+  }, [currentIndex, item?.id, item?.durationSec, item?.kind, item?.origin]);
 
   // Reset runtime fallback whenever user manually picks a mode or audio track
   useEffect(() => {
@@ -412,14 +735,17 @@ export function UnifiedMediaViewer({
     setVideoError(null);
   }, [preferredStreamMode, selectedAudioIndex]);
 
-  // Predictive Lookahead Preloader (preloads n+1, n+2, n-1 photos)
+  // Predictive Lookahead Preloader (preloads upcoming photo/video including shuffle target)
   useEffect(() => {
     if (!items.length) return;
-    const candidateIndices = [
-      (currentIndex + 1) % items.length,
-      (currentIndex + 2) % items.length,
-      (currentIndex - 1 + items.length) % items.length,
-    ];
+    const candidateIndices =
+      playbackOrderMode === 'shuffle' && nextShuffleIndex !== null
+        ? [nextShuffleIndex, (currentIndex + 1) % items.length]
+        : [
+            (currentIndex + 1) % items.length,
+            (currentIndex + 2) % items.length,
+            (currentIndex - 1 + items.length) % items.length,
+          ];
     const uniqueIndices = Array.from(new Set(candidateIndices)).filter(
       (idx) => idx !== currentIndex
     );
@@ -440,9 +766,10 @@ export function UnifiedMediaViewer({
     return () => {
       preloadedImages.length = 0;
     };
-  }, [currentIndex, items]);
+  }, [currentIndex, items, playbackOrderMode, nextShuffleIndex]);
 
-  // Keep active thumbnail centered in bottom filmstrip (including right after revealing)
+  // Keep active thumbnail centered horizontally inside the bottom filmstrip
+  // Uses strip.scrollTo (never scrollIntoView) so ancestor stage containers NEVER jump vertically
   useEffect(() => {
     if (!showFilmstrip || !bottomDockVisible) return;
     const strip = filmstripRef.current;
@@ -451,10 +778,13 @@ export function UnifiedMediaViewer({
       `[data-filmstrip-idx="${currentIndex}"]`
     );
     if (activeEl) {
-      activeEl.scrollIntoView({
+      const targetLeft = Math.max(
+        0,
+        activeEl.offsetLeft - (strip.clientWidth - activeEl.offsetWidth) / 2
+      );
+      strip.scrollTo({
+        left: targetLeft,
         behavior: 'smooth',
-        inline: 'center',
-        block: 'nearest',
       });
     }
   }, [currentIndex, showFilmstrip, bottomDockVisible]);
@@ -510,6 +840,7 @@ export function UnifiedMediaViewer({
     }
 
     const caps = getBrowserCodecCapabilities();
+    const initialStartPos = resumeTimeRef.current > 0.5 ? resumeTimeRef.current : 0;
 
     if (effectiveEngine === 'hls') {
       if (Hls.isSupported()) {
@@ -518,13 +849,21 @@ export function UnifiedMediaViewer({
           lowLatencyMode: false,
           maxBufferLength: 30,
           backBufferLength: 20,
-          startPosition: resumeTimeRef.current > 0.5 ? resumeTimeRef.current : -1,
+          // Explicit 0 prevents hls.js from jumping to the live/tail edge of finished Jellyfin HLS playlists
+          startPosition: initialStartPos,
         });
         hlsRef.current = hls;
         hls.loadSource(activeStreamUrl);
         hls.attachMedia(video);
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (initialStartPos <= 0.5) {
+            try {
+              video.currentTime = 0;
+            } catch {
+              // ignore if not seekable yet
+            }
+          }
           resumeTimeRef.current = 0;
           safePlayVideo(video);
         });
@@ -545,14 +884,28 @@ export function UnifiedMediaViewer({
         return () => {
           hls.destroy();
           hlsRef.current = null;
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
         };
       }
 
       if (caps.nativeHls) {
         video.src = activeStreamUrl;
         video.load();
+        if (initialStartPos <= 0.5) {
+          try {
+            video.currentTime = 0;
+          } catch {
+            // ignore before metadata
+          }
+        }
         safePlayVideo(video);
-        return;
+        return () => {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        };
       }
 
       triggerPlaybackFallback(
@@ -564,6 +917,13 @@ export function UnifiedMediaViewer({
     // Direct Play or Progressive Transcode MP4
     video.src = activeStreamUrl;
     video.load();
+    if (initialStartPos <= 0.5) {
+      try {
+        video.currentTime = 0;
+      } catch {
+        // ignore before metadata
+      }
+    }
     safePlayVideo(video);
 
     return () => {
@@ -571,9 +931,13 @@ export function UnifiedMediaViewer({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
     };
   }, [
     item?.id,
+    visitNonce,
     isVideo,
     isDemoVideo,
     activeStreamUrl,
@@ -600,9 +964,17 @@ export function UnifiedMediaViewer({
     }
   }, [isVideo, isDemoVideo, isPlaying, muted, playbackRate, safePlayVideo]);
 
-  // Continuous photo auto-advance timer
+  // Continuous photo auto-advance timer (paused when repeating a single item)
   useEffect(() => {
-    if (!item || isVideo || !autoAdvance || !isPlaying || zoom > 1 || showInfo) {
+    if (
+      !item ||
+      isVideo ||
+      !autoAdvance ||
+      !isPlaying ||
+      zoom > 1 ||
+      showInfo ||
+      playbackOrderMode === 'repeat-one'
+    ) {
       return;
     }
 
@@ -629,7 +1001,17 @@ export function UnifiedMediaViewer({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [item, isVideo, autoAdvance, isPlaying, zoom, showInfo, photoDurationSec, goNext]);
+  }, [
+    item,
+    isVideo,
+    autoAdvance,
+    isPlaying,
+    zoom,
+    showInfo,
+    photoDurationSec,
+    playbackOrderMode,
+    goNext,
+  ]);
 
   const showSeekBadge = useCallback((label: string) => {
     setSeekBadge(label);
@@ -768,6 +1150,40 @@ export function UnifiedMediaViewer({
     [currentTime, duration, item?.durationSec, handleSeek]
   );
 
+  const cyclePlaybackOrderMode = useCallback(() => {
+    const idx = PLAYBACK_ORDER_CYCLE.indexOf(playbackOrderMode);
+    const nextMode = PLAYBACK_ORDER_CYCLE[(idx + 1) % PLAYBACK_ORDER_CYCLE.length];
+    onChangePlaybackOrderMode(nextMode);
+    showSeekBadge(PLAYBACK_ORDER_META[nextMode].label);
+  }, [playbackOrderMode, onChangePlaybackOrderMode, showSeekBadge]);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isFullscreenRef.current) {
+      setIsPseudoFullscreen(false);
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        }
+      } catch {
+        // ignore exit errors
+      }
+      setIsNativeFullscreen(false);
+      return;
+    }
+
+    try {
+      if (containerRef.current?.requestFullscreen && !document.fullscreenElement) {
+        await containerRef.current.requestFullscreen();
+        setIsNativeFullscreen(true);
+        setIsPseudoFullscreen(false);
+        return;
+      }
+    } catch {
+      // Fallback to in-app immersive fullscreen (iframes / Android TV / webOS)
+    }
+    setIsPseudoFullscreen(true);
+  }, []);
+
   // Keyboard & TV Remote shortcuts (Android TV + LG webOS)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -783,9 +1199,17 @@ export function UnifiedMediaViewer({
         return;
       }
 
+      // Any keyboard or TV remote press reveals hidden fullscreen chrome temporarily
+      if (isFullscreenRef.current && e.key !== 'f' && e.key !== 'F') {
+        const wakeMs =
+          e.key === 'ArrowDown' || e.key === 'ArrowUp' ? 5500 : 3000;
+        wakeFsChrome(wakeMs);
+      }
+
       const activeEl =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const inBottomDock = Boolean(activeEl && bottomDockRef.current?.contains(activeEl));
+      const inFilmstrip = Boolean(activeEl && filmstripRef.current?.contains(activeEl));
       const inTopToolbar = Boolean(activeEl && topToolbarRef.current?.contains(activeEl));
       const inRangeSlider =
         activeEl instanceof HTMLInputElement && activeEl.type === 'range';
@@ -806,6 +1230,11 @@ export function UnifiedMediaViewer({
       // Back button (Escape / Backspace / Android Back / LG webOS 461)
       if (isBackKeyEvent(e)) {
         e.preventDefault();
+        if (isRemoteSeekArmedRef.current) {
+          setIsRemoteSeekArmed(false);
+          showSeekBadge('Spostamento terminato');
+          return;
+        }
         if (showStreamMenu) {
           setShowStreamMenu(false);
           return;
@@ -824,13 +1253,20 @@ export function UnifiedMediaViewer({
           activeEl?.blur();
           return;
         }
+        if (isFullscreenRef.current) {
+          void toggleFullscreen();
+          return;
+        }
         onClose();
         return;
       }
 
-      // TV D-Pad Down: reveal bottom controls & navigate down inside bottom dock
+      // TV D-Pad Down: reveal bottom controls (landing on Play/Pause so Right reaches right-side controls immediately)
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        if (isRemoteSeekArmedRef.current) {
+          setIsRemoteSeekArmed(false);
+        }
         if (inTopToolbar) {
           activeEl?.blur();
           return;
@@ -838,21 +1274,27 @@ export function UnifiedMediaViewer({
         peekBottomDock(6500);
         if (!inBottomDock) {
           window.setTimeout(() => {
-            if (isVideo && scrubberRef.current) {
-              scrubberRef.current.focus({ preventScroll: true });
-            } else {
-              playToggleBtnRef.current?.focus({ preventScroll: true });
-            }
+            playToggleBtnRef.current?.focus({ preventScroll: true });
           }, 40);
+        } else if (inRangeSlider && playToggleBtnRef.current) {
+          playToggleBtnRef.current.focus({ preventScroll: true });
         } else if (bottomDockRef.current) {
           moveSpatialFocus('down', bottomDockRef.current);
         }
         return;
       }
 
-      // TV D-Pad Up: move up inside bottom dock, hide dock back to stage, or jump to top toolbar
+      // TV D-Pad Up: from any filmstrip thumbnail always land on Play/Pause; otherwise climb dock rows -> stage -> top toolbar
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        if (isRemoteSeekArmedRef.current) {
+          setIsRemoteSeekArmed(false);
+        }
+        if (inFilmstrip && playToggleBtnRef.current) {
+          peekBottomDock(6500);
+          playToggleBtnRef.current.focus({ preventScroll: true });
+          return;
+        }
         if (inBottomDock && bottomDockRef.current) {
           const movedUp = moveSpatialFocus('up', bottomDockRef.current);
           if (!movedUp) {
@@ -865,18 +1307,30 @@ export function UnifiedMediaViewer({
           return;
         }
         if (!inTopToolbar && topToolbarRef.current) {
-          moveSpatialFocus('down', topToolbarRef.current);
+          if (isFullscreenRef.current) {
+            window.setTimeout(() => {
+              if (topToolbarRef.current) {
+                moveSpatialFocus('down', topToolbarRef.current);
+              }
+            }, 50);
+          } else {
+            moveSpatialFocus('down', topToolbarRef.current);
+          }
         }
         return;
       }
 
-      // Left / Right: scrub video cleanly on range bar, navigate focused TV bar, or switch Previous / Next item
+      // Left / Right: on scrubber, ONLY seek after pressing OK; otherwise move along the focused bar or switch items
       if (e.key === 'ArrowRight') {
         if (inRangeSlider) {
           e.preventDefault();
           peekBottomDock(6500);
-          const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
-          stepSeekByDelta(stepSec);
+          if (isRemoteSeekArmedRef.current) {
+            const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
+            stepSeekByDelta(stepSec);
+          } else {
+            showSeekBadge('Premi OK per spostarti nel video');
+          }
           return;
         }
         if (inBottomDock && bottomDockRef.current) {
@@ -896,8 +1350,12 @@ export function UnifiedMediaViewer({
         if (inRangeSlider) {
           e.preventDefault();
           peekBottomDock(6500);
-          const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
-          stepSeekByDelta(-stepSec);
+          if (isRemoteSeekArmedRef.current) {
+            const stepSec = (duration || item?.durationSec || 0) > 60 ? 10 : 5;
+            stepSeekByDelta(-stepSec);
+          } else {
+            showSeekBadge('Premi OK per spostarti nel video');
+          }
           return;
         }
         if (inBottomDock && bottomDockRef.current) {
@@ -913,8 +1371,19 @@ export function UnifiedMediaViewer({
         }
         e.preventDefault();
         goPrev();
-      } else if (e.key === 'Enter' && (inRangeSlider || (!inBottomDock && !inTopToolbar))) {
-        // TV Remote OK/Center button toggles Play/Pause on stage or on scrubber
+      } else if (isOkKeyEvent(e) && inRangeSlider) {
+        // TV Remote OK/Center button toggles seek-lock mode on the video timeline scrubber
+        e.preventDefault();
+        peekBottomDock(7000);
+        if (isRemoteSeekArmedRef.current) {
+          setIsRemoteSeekArmed(false);
+          showSeekBadge('Posizione confermata');
+        } else {
+          setIsRemoteSeekArmed(true);
+          showSeekBadge('Usa ← / → per spostarti · OK per confermare');
+        }
+      } else if (isOkKeyEvent(e) && !inBottomDock && !inTopToolbar) {
+        // TV Remote OK/Center button toggles Play/Pause when focused on stage
         e.preventDefault();
         setIsPlaying((prev) => !prev);
         peekBottomDock(2400);
@@ -934,6 +1403,9 @@ export function UnifiedMediaViewer({
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         void toggleFullscreen();
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        cyclePlaybackOrderMode();
       } else if (e.key === 't' || e.key === 'T') {
         e.preventDefault();
         onToggleFilmstrip();
@@ -957,35 +1429,39 @@ export function UnifiedMediaViewer({
     showInfo,
     showStreamMenu,
     isBottomPeeking,
+    wakeFsChrome,
+    toggleFullscreen,
+    cyclePlaybackOrderMode,
+    showSeekBadge,
   ]);
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const nativeActive = Boolean(document.fullscreenElement);
+      setIsNativeFullscreen(nativeActive);
+      if (!nativeActive) {
+        setIsPseudoFullscreen(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const toggleFullscreen = async () => {
-    try {
-      if (!document.fullscreenElement && containerRef.current) {
-        await containerRef.current.requestFullscreen();
-      } else if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      }
-    } catch {
-      // Fullscreen may be restricted inside iframes
-    }
-  };
-
   const handleVideoEnded = useCallback(() => {
-    if (autoAdvance && items.length > 1) {
-      goNext();
+    if (playbackOrderMode === 'repeat-one') {
+      restartCurrentItem();
+      return;
+    }
+    if (autoAdvance) {
+      if (items.length > 1) {
+        goNext();
+      } else {
+        restartCurrentItem();
+      }
     } else {
       setIsPlaying(false);
     }
-  }, [autoAdvance, goNext, items.length]);
+  }, [playbackOrderMode, autoAdvance, goNext, items.length, restartCurrentItem]);
 
   const cyclePlaybackRate = () => {
     const idx = SPEED_OPTIONS.indexOf(playbackRate);
@@ -1002,7 +1478,13 @@ export function UnifiedMediaViewer({
   if (!item) return null;
 
   const nextItem =
-    items.length > 1 ? items[(currentIndex + 1) % items.length] : null;
+    playbackOrderMode === 'repeat-one'
+      ? null
+      : items.length > 1
+      ? playbackOrderMode === 'shuffle' && nextShuffleIndex !== null
+        ? items[nextShuffleIndex] ?? null
+        : items[(currentIndex + 1) % items.length]
+      : null;
   const nextVideoPreloadUrl =
     nextItem &&
     nextItem.kind === 'video' &&
@@ -1044,9 +1526,16 @@ export function UnifiedMediaViewer({
       role="dialog"
       aria-modal="true"
       aria-label={`Visualizzatore multimediale: ${item.title}`}
-      className="fixed inset-0 z-50 flex flex-col bg-[#050507] text-zinc-100 select-none"
+      className={`fixed inset-0 z-50 flex flex-col bg-[#050507] text-zinc-100 select-none ${
+        hideCursor ? 'cursor-none' : ''
+      }`}
+      onMouseMove={handleContainerMouseMove}
+      onMouseDown={() => {
+        if (isFullscreenRef.current) wakeFsChrome(2800);
+      }}
       onTouchStart={(e) => {
         touchStartX.current = e.touches[0]?.clientX ?? null;
+        if (isFullscreenRef.current) wakeFsChrome(3200);
       }}
       onTouchEnd={(e) => {
         if (touchStartX.current === null || zoom > 1) return;
@@ -1058,7 +1547,15 @@ export function UnifiedMediaViewer({
       }}
     >
       {/* Top continuous progress hairline */}
-      <div className="h-[2px] w-full bg-white/10">
+      <div
+        className={`h-[2px] w-full bg-white/10 transition-opacity duration-300 ${
+          isFullscreen
+            ? chromeVisible
+              ? 'absolute inset-x-0 top-0 z-40 opacity-100'
+              : 'absolute inset-x-0 top-0 z-40 opacity-0 pointer-events-none'
+            : ''
+        }`}
+      >
         <div
           className="h-full bg-[#2563EB] transition-[width] duration-75 ease-linear"
           style={{ width: `${Math.round(progressRatio * 100)}%` }}
@@ -1068,7 +1565,14 @@ export function UnifiedMediaViewer({
       {/* Top Viewer Toolbar */}
       <div
         ref={topToolbarRef}
-        className="flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#09090B]/90 px-4 py-3 backdrop-blur-md sm:px-6"
+        data-tv-no-scroll="true"
+        className={`flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#09090B]/90 px-4 py-3 backdrop-blur-md transition-all duration-300 ease-out sm:px-6 ${
+          isFullscreen
+            ? chromeVisible
+              ? 'absolute inset-x-0 top-[2px] z-30 translate-y-0 opacity-100 pointer-events-auto'
+              : 'absolute inset-x-0 top-[2px] z-30 -translate-y-full opacity-0 pointer-events-none'
+            : ''
+        }`}
       >
         <div className="min-w-0 flex-1">
           <h2 className="truncate font-display text-base font-semibold text-white">
@@ -1114,18 +1618,41 @@ export function UnifiedMediaViewer({
                 : 'border-white/10 bg-[#141418] text-zinc-400 hover:text-zinc-100'
             }`}
           >
-            <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+            <ListVideo className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">
               {autoAdvance ? 'Sequenza attiva' : 'Sequenza off'}
             </span>
           </button>
 
-          {autoAdvance && (
+          <button
+            type="button"
+            onClick={cyclePlaybackOrderMode}
+            title={PLAYBACK_ORDER_META[playbackOrderMode].title}
+            aria-label={PLAYBACK_ORDER_META[playbackOrderMode].title}
+            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              playbackOrderMode !== 'repeat-all'
+                ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                : 'border-white/10 bg-[#141418] text-zinc-200 hover:border-white/25 hover:text-white'
+            }`}
+          >
+            {playbackOrderMode === 'shuffle' ? (
+              <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : playbackOrderMode === 'repeat-one' ? (
+              <Repeat1 className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden md:inline">
+              {PLAYBACK_ORDER_META[playbackOrderMode].label}
+            </span>
+          </button>
+
+          {autoAdvance && playbackOrderMode !== 'repeat-one' && (
             <button
               type="button"
               onClick={cyclePhotoDuration}
               title="Durata di permanenza sulle foto"
-              className="hidden h-10 items-center rounded-lg border border-white/10 bg-[#141418] px-2.5 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white md:inline-flex whitespace-nowrap shrink-0"
+              className="hidden h-10 items-center rounded-lg border border-white/10 bg-[#141418] px-2.5 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white lg:inline-flex whitespace-nowrap shrink-0"
             >
               Foto {photoDurationSec}s
             </button>
@@ -1182,8 +1709,13 @@ export function UnifiedMediaViewer({
           <button
             type="button"
             onClick={() => void toggleFullscreen()}
-            aria-label={isFullscreen ? 'Esci da schermo intero' : 'Schermo intero'}
-            className="hidden h-10 w-10 items-center justify-center rounded-lg text-zinc-300 transition-colors hover:bg-white/10 hover:text-white sm:flex"
+            aria-label={isFullscreen ? 'Esci da schermo intero (F)' : 'Schermo intero (F)'}
+            title={isFullscreen ? 'Esci da schermo intero (F)' : 'Schermo intero (F)'}
+            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+              isFullscreen
+                ? 'bg-[#2563EB]/25 text-white ring-1 ring-[#2563EB]'
+                : 'text-zinc-300 hover:bg-white/10 hover:text-white'
+            }`}
           >
             {isFullscreen ? (
               <Minimize2 className="h-4 w-4" aria-hidden="true" />
@@ -1204,26 +1736,33 @@ export function UnifiedMediaViewer({
       </div>
 
       {/* Main Stage + Optional Inspector Drawer */}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-clip">
         <div
           ref={stageRef}
           onMouseMove={handleStageMouseMove}
           onMouseLeave={handleStageMouseLeave}
           onTouchEnd={(e) => {
+            if (isFullscreenRef.current) return;
             const touchY = e.changedTouches[0]?.clientY;
             const rect = e.currentTarget.getBoundingClientRect();
             if (typeof touchY === 'number' && rect.bottom - touchY <= 120) {
               peekBottomDock(3500);
             }
           }}
-          className="relative flex flex-1 items-center justify-center overflow-hidden p-3 sm:p-5"
+          className={`relative flex flex-1 items-center justify-center overflow-clip ${
+            isFullscreen ? 'p-0' : 'p-3 sm:p-5'
+          }`}
         >
           {items.length > 1 && (
             <button
               type="button"
               onClick={goPrev}
               aria-label="Elemento precedente"
-              className="absolute left-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB]"
+              className={`absolute left-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all duration-300 hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
+                chromeVisible
+                  ? 'opacity-100 pointer-events-auto'
+                  : 'opacity-0 pointer-events-none'
+              }`}
             >
               <ChevronLeft className="h-6 w-6" aria-hidden="true" />
             </button>
@@ -1234,7 +1773,11 @@ export function UnifiedMediaViewer({
               type="button"
               onClick={goNext}
               aria-label="Elemento successivo"
-              className="absolute right-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB]"
+              className={`absolute right-3 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm ring-1 ring-white/15 transition-all duration-300 hover:scale-105 hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
+                chromeVisible
+                  ? 'opacity-100 pointer-events-auto'
+                  : 'opacity-0 pointer-events-none'
+              }`}
             >
               <ChevronRight className="h-6 w-6" aria-hidden="true" />
             </button>
@@ -1256,9 +1799,16 @@ export function UnifiedMediaViewer({
                 onEnded={handleVideoEnded}
                 onTogglePlay={() => setIsPlaying((p) => !p)}
                 expanded
+                immersive={isFullscreen}
+                hideCursor={hideCursor}
+                restartSeq={visitNonce}
               />
             ) : (
-              <div className="relative flex max-h-full max-w-full items-center justify-center">
+              <div
+                className={`relative flex items-center justify-center ${
+                  isFullscreen ? 'h-screen w-screen' : 'max-h-full max-w-full'
+                }`}
+              >
                 {videoError ? (
                   <div className="max-w-md rounded-xl border border-white/10 bg-[#111114] p-6 text-center">
                     <Film className="mx-auto h-8 w-8 text-zinc-400" aria-hidden="true" />
@@ -1292,7 +1842,7 @@ export function UnifiedMediaViewer({
                   </div>
                 ) : (
                   <video
-                    key={`${item.id}-${effectiveEngine}-${activeAudioTrack?.index ?? 'default'}-${transcodeOffsetSec}`}
+                    key={`${item.id}-${visitNonce}-${effectiveEngine}-${activeAudioTrack?.index ?? 'default'}-${transcodeOffsetSec}`}
                     ref={videoRef}
                     poster={item.thumbnailUrl || undefined}
                     playsInline
@@ -1301,6 +1851,13 @@ export function UnifiedMediaViewer({
                     onClick={() => setIsPlaying((p) => !p)}
                     onLoadedMetadata={(e) => {
                       const v = e.currentTarget;
+                      if (forceStartZeroRef.current && resumeTimeRef.current <= 0.5 && v.currentTime > 0.25) {
+                        try {
+                          v.currentTime = 0;
+                        } catch {
+                          // ignore if not seekable yet
+                        }
+                      }
                       if (Number.isFinite(v.duration) && v.duration > 0) {
                         const reportedTotal =
                           effectiveEngine === 'transcode'
@@ -1354,7 +1911,11 @@ export function UnifiedMediaViewer({
                         );
                       }
                     }}
-                    className="max-h-[calc(100vh-104px)] max-w-[94vw] cursor-pointer rounded-lg bg-black object-contain shadow-2xl"
+                    className={`${
+                      isFullscreen
+                        ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
+                        : 'max-h-[calc(100vh-104px)] max-w-[94vw] rounded-lg shadow-2xl'
+                    } ${hideCursor ? 'cursor-none' : 'cursor-pointer'} bg-black object-contain`}
                   />
                 )}
 
@@ -1367,7 +1928,7 @@ export function UnifiedMediaViewer({
                   </div>
                 )}
 
-                {autoplayMutedNotice && !videoError && (
+                {autoplayMutedNotice && !videoError && chromeVisible && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1375,7 +1936,9 @@ export function UnifiedMediaViewer({
                       setAutoplayMutedNotice(false);
                       if (videoRef.current) videoRef.current.muted = false;
                     }}
-                    className="absolute right-4 top-4 inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-2 text-xs font-medium text-white backdrop-blur-md ring-1 ring-white/20 hover:bg-black"
+                    className={`absolute right-4 inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-2 text-xs font-medium text-white backdrop-blur-md ring-1 ring-white/20 hover:bg-black ${
+                      isFullscreen ? 'top-20' : 'top-4'
+                    }`}
                   >
                     <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Attiva audio</span>
@@ -1386,7 +1949,9 @@ export function UnifiedMediaViewer({
           ) : (
             <div
               onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
-              className="relative flex max-h-full max-w-full items-center justify-center overflow-hidden"
+              className={`relative flex items-center justify-center overflow-hidden ${
+                isFullscreen ? 'h-screen w-screen' : 'max-h-full max-w-full'
+              }`}
             >
               <img
                 key={item.id}
@@ -1395,8 +1960,16 @@ export function UnifiedMediaViewer({
                 referrerPolicy="no-referrer"
                 onLoad={() => setImgLoaded(true)}
                 style={{ transform: `scale(${zoom})` }}
-                className={`max-h-[calc(100vh-104px)] max-w-[94vw] rounded-lg object-contain shadow-2xl transition-all duration-200 ease-out ${
-                  zoom > 1 ? 'cursor-zoom-out' : 'cursor-zoom-in'
+                className={`${
+                  isFullscreen
+                    ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
+                    : 'max-h-[calc(100vh-104px)] max-w-[94vw] rounded-lg shadow-2xl'
+                } object-contain transition-all duration-200 ease-out ${
+                  hideCursor
+                    ? 'cursor-none'
+                    : zoom > 1
+                    ? 'cursor-zoom-out'
+                    : 'cursor-zoom-in'
                 } ${imgLoaded ? 'opacity-100' : 'opacity-50'}`}
               />
             </div>
@@ -1414,9 +1987,13 @@ export function UnifiedMediaViewer({
             />
           )}
 
-          {/* Seek timecode overlay badge for TV remote seeking */}
-          {seekBadge && isVideo && !videoError && (
-            <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
+          {/* Seek / playback mode overlay badge */}
+          {seekBadge && !videoError && (
+            <div
+              className={`pointer-events-none absolute inset-x-0 z-20 flex justify-center ${
+                isFullscreen && chromeVisible ? 'top-20' : 'top-6'
+              }`}
+            >
               <div className="rounded-lg bg-black/80 px-4 py-2 font-mono text-sm font-medium tabular-nums text-white backdrop-blur-md ring-1 ring-white/20 shadow-xl">
                 {seekBadge}
               </div>
@@ -1426,24 +2003,39 @@ export function UnifiedMediaViewer({
           {/* Auto-Hiding Bottom Transport Controls + Toggleable Mixed Filmstrip */}
           <div
             ref={bottomDockRef}
-            onMouseEnter={() => setIsPointerInBottomZone(true)}
+            data-tv-no-scroll="true"
+            onMouseEnter={() => {
+              if (!isFullscreenRef.current) setIsPointerInBottomZone(true);
+            }}
             className={`absolute inset-x-0 bottom-0 z-20 border-t border-white/[0.08] bg-gradient-to-t from-[#050507]/95 via-[#09090B]/92 to-[#09090B]/85 px-4 pb-3 pt-2.5 backdrop-blur-md transition-all duration-300 ease-out sm:px-6 ${
               bottomDockVisible
                 ? 'translate-y-0 opacity-100 pointer-events-auto'
                 : 'translate-y-full opacity-0 pointer-events-none'
             }`}
           >
-            {/* Dedicated Full-Width Video Scrubber Row (clean TV D-Pad Left/Right seeking) */}
+            {/* Dedicated Full-Width Video Scrubber Row (requires OK press on TV remote to unlock Left/Right seek) */}
             {isVideo && (
               <div className="mx-auto mb-2.5 flex max-w-4xl items-center gap-3">
                 <span className="w-11 shrink-0 font-mono text-xs tabular-nums text-zinc-300">
                   {formatDuration(currentTime)}
                 </span>
 
-                <div className="relative flex flex-1 items-center py-1">
-                  <div className="pointer-events-none absolute inset-x-0 h-1.5 rounded-full bg-white/15">
+                <div
+                  className={`relative flex flex-1 items-center rounded-md py-1 transition-all ${
+                    isRemoteSeekArmed
+                      ? 'bg-[#2563EB]/20 px-2 ring-2 ring-[#60A5FA]'
+                      : ''
+                  }`}
+                >
+                  <div
+                    className={`pointer-events-none absolute inset-x-0 rounded-full bg-white/15 transition-all ${
+                      isRemoteSeekArmed ? 'mx-2 h-2' : 'h-1.5'
+                    }`}
+                  >
                     <div
-                      className="h-full rounded-full bg-[#2563EB]"
+                      className={`h-full rounded-full ${
+                        isRemoteSeekArmed ? 'bg-[#60A5FA]' : 'bg-[#2563EB]'
+                      }`}
                       style={{
                         width: `${
                           duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
@@ -1459,8 +2051,13 @@ export function UnifiedMediaViewer({
                     step={0.5}
                     value={Math.min(currentTime, duration || 0)}
                     onPointerDown={() => setIsScrubbing(true)}
+                    onBlur={() => setIsRemoteSeekArmed(false)}
                     onChange={(e) => handleSeek(Number(e.target.value), false)}
-                    aria-label="Posizione video (frecce sinistra/destra per spostarti)"
+                    aria-label={
+                      isRemoteSeekArmed
+                        ? 'Spostamento video attivo: usa sinistra o destra, poi OK per confermare'
+                        : 'Posizione video: premi OK per attivare lo spostamento con le frecce'
+                    }
                     className="cinema-range relative z-10 w-full"
                   />
                 </div>
@@ -1496,11 +2093,17 @@ export function UnifiedMediaViewer({
                     <span className="hidden sm:inline truncate text-zinc-400">
                       {isPlaying ? 'In riproduzione' : 'In pausa'}
                     </span>
-                    {nextItem && (
+                    {playbackOrderMode === 'repeat-one' ? (
                       <span className="hidden md:inline truncate text-zinc-500">
-                        · Prossimo: {nextItem.kind === 'video' ? 'Video' : 'Foto'} —{' '}
-                        {nextItem.title}
+                        · Ripetizione singolo attiva
                       </span>
+                    ) : (
+                      nextItem && (
+                        <span className="hidden md:inline truncate text-zinc-500">
+                          · Prossimo{playbackOrderMode === 'shuffle' ? ' (casuale)' : ''}:{' '}
+                          {nextItem.kind === 'video' ? 'Video' : 'Foto'} — {nextItem.title}
+                        </span>
+                      )
                     )}
                   </div>
 
@@ -1628,7 +2231,9 @@ export function UnifiedMediaViewer({
               ) : (
                 <div className="flex flex-1 items-center justify-between gap-4 text-xs text-zinc-400">
                   <span>
-                    {autoAdvance
+                    {playbackOrderMode === 'repeat-one'
+                      ? 'Ripetizione singolo contenuto attiva · usa ← / → per cambiare manualmente'
+                      : autoAdvance
                       ? isPlaying
                         ? `Foto in vista · passaggio automatico al prossimo elemento tra ${Math.max(
                             1,
@@ -1639,8 +2244,8 @@ export function UnifiedMediaViewer({
                   </span>
                   {nextItem && (
                     <span className="hidden sm:inline truncate text-zinc-500">
-                      Prossimo: {nextItem.kind === 'video' ? 'Video' : 'Foto'} —{' '}
-                      {nextItem.title}
+                      Prossimo{playbackOrderMode === 'shuffle' ? ' (casuale)' : ''}:{' '}
+                      {nextItem.kind === 'video' ? 'Video' : 'Foto'} — {nextItem.title}
                     </span>
                   )}
                 </div>
@@ -1683,7 +2288,8 @@ export function UnifiedMediaViewer({
             {showFilmstrip && (
               <div
                 ref={filmstripRef}
-                className="mx-auto flex max-w-5xl items-center gap-2 overflow-x-auto pb-1 pt-0.5"
+                data-tv-hscroll="true"
+                className="relative mx-auto flex max-w-5xl items-center gap-2 overflow-x-auto pb-1 pt-0.5"
               >
                 {items.map((entry, idx) => {
                   const active = idx === currentIndex;
@@ -1692,7 +2298,15 @@ export function UnifiedMediaViewer({
                       key={entry.id}
                       type="button"
                       data-filmstrip-idx={idx}
-                      onClick={() => onChangeIndex(idx)}
+                      onClick={() => {
+                        if (playbackOrderMode === 'shuffle' && idx !== currentIndex) {
+                          shuffleHistoryRef.current.push(currentIndex);
+                          if (shuffleHistoryRef.current.length > 200) {
+                            shuffleHistoryRef.current.shift();
+                          }
+                        }
+                        onChangeIndex(idx);
+                      }}
                       aria-label={`Vai a ${entry.title}`}
                       className={`relative h-12 w-16 shrink-0 overflow-hidden rounded-md transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] ${
                         active
@@ -1731,7 +2345,11 @@ export function UnifiedMediaViewer({
 
         {/* Slide-out EXIF, Codec & Stream Diagnostics Inspector */}
         {showInfo && (
-          <aside className="w-80 shrink-0 overflow-y-auto border-l border-white/[0.08] bg-[#0D0D10] p-5">
+          <aside
+            className={`w-80 shrink-0 overflow-y-auto border-l border-white/[0.08] bg-[#0D0D10] p-5 ${
+              isFullscreen ? 'pt-20' : ''
+            }`}
+          >
             <h3 className="font-display text-base font-semibold text-white">
               Informazioni file
             </h3>
