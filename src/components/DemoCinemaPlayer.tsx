@@ -236,7 +236,7 @@ export function DemoCinemaPlayer({
       onClick={onTogglePlay}
       className={`relative flex items-center justify-center overflow-hidden bg-black ${
         immersive
-          ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
+          ? 'h-[100dvh] w-full max-h-[100dvh] max-w-full rounded-none'
           : 'max-h-full max-w-full rounded-lg shadow-2xl'
       } ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
     >
@@ -246,10 +246,10 @@ export function DemoCinemaPlayer({
         height={720}
         className={`${
           immersive
-            ? 'h-screen w-screen max-h-screen max-w-screen'
+            ? 'h-[100dvh] w-full max-h-[100dvh] max-w-full'
             : expanded
-            ? 'max-h-[calc(100vh-104px)] max-w-[94vw]'
-            : 'max-h-[76vh] max-w-[92vw]'
+            ? 'max-h-full max-w-full sm:max-h-[calc(100vh-104px)] sm:max-w-[94vw]'
+            : 'max-h-[76dvh] max-w-full sm:max-h-[76vh] sm:max-w-[92vw]'
         } object-contain`}
         aria-label={`Riproduzione video: ${item.title}`}
       />

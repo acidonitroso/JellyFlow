@@ -476,7 +476,7 @@ export default function App() {
     : albumsList.find((a) => a.id === selectedDemoAlbumId)?.name || 'Tutta la raccolta';
 
   return (
-    <div className="min-h-screen bg-[#09090B] text-[#F4F4F5]">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-[#09090B] text-[#F4F4F5]">
       <TopBar
         activeSection={activeSection}
         onSelectSection={(sec) => {
@@ -496,7 +496,7 @@ export default function App() {
         className="hidden"
       />
 
-      <main className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 sm:px-6 lg:px-8">
+      <main className="mx-auto w-full max-w-[1440px] px-3 pb-16 pt-5 sm:px-6 sm:pt-6 lg:px-8">
         {activeSection === 'server' ? (
           <ServerConnectPanel
             session={session}
@@ -531,7 +531,7 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 {!session && (
                   <button
                     type="button"
@@ -610,7 +610,7 @@ export default function App() {
               <div className="min-w-0">
                 {/* Jellyfin Breadcrumb trail when navigating nested folders */}
                 {session && activeSection === 'library' && jfBreadcrumbs.length > 1 && (
-                  <nav aria-label="Percorso cartelle" className="mb-2 flex items-center gap-1.5 text-xs text-zinc-400">
+                  <nav aria-label="Percorso cartelle" className="mb-2 flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
                     {jfBreadcrumbs.map((crumb, idx) => (
                       <span key={crumb.id} className="inline-flex items-center gap-1.5">
                         {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-zinc-600" aria-hidden="true" />}
@@ -759,7 +759,7 @@ export default function App() {
 
               <div className="flex flex-wrap items-center gap-2.5">
                 {/* Search */}
-                <div className="relative flex-1 sm:w-56 sm:flex-none">
+                <div className="relative min-w-0 flex-1 sm:w-56 sm:flex-none">
                   <Search
                     className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
                     aria-hidden="true"

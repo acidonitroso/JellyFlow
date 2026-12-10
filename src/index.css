@@ -7,7 +7,16 @@
 }
 
 @layer base {
-  html {
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  html,
+  body {
     font-family: var(--font-sans);
     background-color: #09090b;
     color: #f4f4f5;
@@ -19,7 +28,14 @@
   }
 }
 
-/* Subtle custom scrollbars for dark cinema gallery */
+/* Subtle custom scrollbars for dark cinema gallery (hidden on touch smartphones) */
+@media (pointer: coarse) {
+  ::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

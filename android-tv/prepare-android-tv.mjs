@@ -301,7 +301,8 @@ if (!manifest.includes('android.intent.category.LEANBACK_LAUNCHER')) {
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
-// 4. Patch MainActivity.java for uninterrupted video autoplay, dark background, and keep screen on
+// 4. Patch MainActivity.java for uninterrupted video autoplay, dark background, keep screen on,
+// and native safe-area insets on Android smartphones (leaving Android TV 100% untouched)
 const mainActivityPath = path.join(
   appMain,
   'java',
@@ -314,18 +315,62 @@ const mainActivityPath = path.join(
 if (fs.existsSync(mainActivityPath)) {
   const mainActivitySource = `package com.jellyflow.tv;
 
+import android.app.UiModeManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private boolean isTelevisionDevice() {
+        UiModeManager uiModeManager = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+        return uiModeManager != null
+            && uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        // Apply safe-area padding for status bar, camera cutout, and gesture nav bar
+        // ONLY on Android smartphones/tablets — Android TV remains 100% untouched.
+        if (!isTelevisionDevice()) {
+            Window window = getWindow();
+            int obsidian = Color.parseColor("#09090B");
+            window.setStatusBarColor(obsidian);
+            window.setNavigationBarColor(obsidian);
+            WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(window, window.getDecorView());
+            if (controller != null) {
+                controller.setAppearanceLightStatusBars(false);
+                controller.setAppearanceLightNavigationBars(false);
+            }
+
+            View content = findViewById(android.R.id.content);
+            if (content != null) {
+                content.setBackgroundColor(obsidian);
+                ViewCompat.setOnApplyWindowInsetsListener(content, (v, windowInsets) -> {
+                    Insets bars = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars()
+                            | WindowInsetsCompat.Type.displayCutout()
+                    );
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                    return WindowInsetsCompat.CONSUMED;
+                });
+                ViewCompat.requestApplyInsets(content);
+            }
+        }
     }
 
     @Override
@@ -338,6 +383,15 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             settings.setDomStorageEnabled(true);
+            if (!isTelevisionDevice()) {
+                settings.setUseWideViewPort(true);
+                settings.setLoadWithOverviewMode(true);
+                settings.setSupportZoom(false);
+                settings.setBuiltInZoomControls(false);
+                settings.setDisplayZoomControls(false);
+                webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                webView.setHorizontalScrollBarEnabled(false);
+            }
         }
     }
 }
@@ -345,4 +399,4 @@ public class MainActivity extends BridgeActivity {
   fs.writeFileSync(mainActivityPath, mainActivitySource, 'utf8');
 }
 
-console.log('Android TV configuration applied successfully (Leanback banner, icons, HTTP LAN cleartext, WebView autoplay).');
+console.log('Android TV + Smartphone configuration applied successfully (Leanback banner, icons, HTTP LAN cleartext, WebView autoplay, phone safe-area insets).');

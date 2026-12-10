@@ -127,11 +127,11 @@ export function ServerConnectPanel({
   };
 
   return (
-    <div className="mx-auto max-w-5xl py-8">
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
+    <div className="mx-auto w-full max-w-5xl py-4 sm:py-8">
+      <div className="grid grid-cols-1 gap-6 sm:gap-8 lg:grid-cols-12 lg:items-start">
         {/* Left Column: Connection Form */}
-        <div className="lg:col-span-7">
-          <div className="rounded-2xl border border-white/[0.08] bg-[#111114] p-6 sm:p-8">
+        <div className="min-w-0 lg:col-span-7">
+          <div className="rounded-2xl border border-white/[0.08] bg-[#111114] p-4 sm:p-8">
             <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
               {session ? 'Connessione Jellyfin attiva' : 'Connetti il tuo server Jellyfin'}
             </h1>
@@ -140,14 +140,14 @@ export function ServerConnectPanel({
             </p>
 
             {session && (
-              <div className="mt-6 rounded-xl border border-white/[0.08] bg-[#18181B] p-5">
+              <div className="mt-6 rounded-xl border border-white/[0.08] bg-[#18181B] p-4 sm:p-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex items-center gap-2 text-sm font-medium text-emerald-400">
-                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                      <span>Connesso a {session.serverName}</span>
+                      <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span className="truncate">Connesso a {session.serverName}</span>
                     </div>
-                    <p className="mt-1.5 font-mono text-xs text-zinc-400">
+                    <p className="mt-1.5 break-all font-mono text-xs text-zinc-400">
                       {session.serverUrl} · Utente: {session.username}
                       {session.serverVersion ? ` · Jellyfin ${session.serverVersion}` : ''}
                     </p>
@@ -174,7 +174,7 @@ export function ServerConnectPanel({
                   Indirizzo server Jellyfin
                 </label>
                 <div className="mt-1.5 flex gap-2">
-                  <div className="relative flex-1">
+                  <div className="relative min-w-0 flex-1">
                     <Server
                       className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500"
                       aria-hidden="true"
@@ -226,7 +226,7 @@ export function ServerConnectPanel({
                   <span className="block text-xs font-medium text-zinc-300">
                     Modalità di connessione
                   </span>
-                  <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-lg bg-[#09090B] p-1 border border-white/[0.08]">
+                  <div className="mt-1.5 grid grid-cols-1 gap-1 rounded-lg border border-white/[0.08] bg-[#09090B] p-1 sm:grid-cols-2">
                     <button
                       type="button"
                       onClick={() => setConnectionMode('direct')}

@@ -1526,7 +1526,7 @@ export function UnifiedMediaViewer({
       role="dialog"
       aria-modal="true"
       aria-label={`Visualizzatore multimediale: ${item.title}`}
-      className={`fixed inset-0 z-50 flex flex-col bg-[#050507] text-zinc-100 select-none ${
+      className={`fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden bg-[#050507] text-zinc-100 select-none ${
         hideCursor ? 'cursor-none' : ''
       }`}
       onMouseMove={handleContainerMouseMove}
@@ -1566,7 +1566,7 @@ export function UnifiedMediaViewer({
       <div
         ref={topToolbarRef}
         data-tv-no-scroll="true"
-        className={`flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#09090B]/90 px-4 py-3 backdrop-blur-md transition-all duration-300 ease-out sm:px-6 ${
+        className={`flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#09090B]/90 px-3 py-2 backdrop-blur-md transition-all duration-300 ease-out sm:gap-4 sm:px-6 sm:py-3 ${
           isFullscreen
             ? chromeVisible
               ? 'absolute inset-x-0 top-[2px] z-30 translate-y-0 opacity-100 pointer-events-auto'
@@ -1575,25 +1575,25 @@ export function UnifiedMediaViewer({
         }`}
       >
         <div className="min-w-0 flex-1">
-          <h2 className="truncate font-display text-base font-semibold text-white">
+          <h2 className="truncate font-display text-sm font-semibold text-white sm:text-base">
             {item.title}
           </h2>
-          <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400">
-            <span className="font-mono tabular-nums text-zinc-300">
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-400 sm:gap-2 sm:text-xs">
+            <span className="font-mono tabular-nums text-zinc-300 shrink-0">
               {currentIndex + 1} / {items.length}
             </span>
             <span aria-hidden="true">·</span>
-            <span>
+            <span className="truncate">
               {isVideo
                 ? isJellyfinVideo
                   ? `Video · ${engineShortLabel}`
-                  : 'Video in riproduzione'
+                  : 'Video'
                 : 'Foto'}
             </span>
             {formatResolutionLabel(item.width, item.height) && (
               <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">
+                <span className="hidden sm:inline" aria-hidden="true">·</span>
+                <span className="hidden sm:inline font-mono tabular-nums">
                   {formatResolutionLabel(item.width, item.height)}
                 </span>
               </>
@@ -1607,12 +1607,12 @@ export function UnifiedMediaViewer({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={onToggleAutoAdvance}
             title="Avanzamento automatico tra foto e video"
-            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:h-10 sm:px-3 ${
               autoAdvance
                 ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
                 : 'border-white/10 bg-[#141418] text-zinc-400 hover:text-zinc-100'
@@ -1629,7 +1629,7 @@ export function UnifiedMediaViewer({
             onClick={cyclePlaybackOrderMode}
             title={PLAYBACK_ORDER_META[playbackOrderMode].title}
             aria-label={PLAYBACK_ORDER_META[playbackOrderMode].title}
-            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:h-10 sm:px-3 ${
               playbackOrderMode !== 'repeat-all'
                 ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
                 : 'border-white/10 bg-[#141418] text-zinc-200 hover:border-white/25 hover:text-white'
@@ -1683,7 +1683,7 @@ export function UnifiedMediaViewer({
             aria-label={
               item.isFavorite ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti'
             }
-            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors hover:bg-white/10 ${
+            className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/10 sm:h-10 sm:w-10 ${
               item.isFavorite ? 'text-rose-400' : 'text-zinc-300 hover:text-white'
             }`}
           >
@@ -1697,7 +1697,7 @@ export function UnifiedMediaViewer({
             type="button"
             onClick={() => setShowInfo((prev) => !prev)}
             aria-label="Dettagli e metadati"
-            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+            className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors sm:h-10 sm:w-10 ${
               showInfo
                 ? 'bg-white/15 text-white'
                 : 'text-zinc-300 hover:bg-white/10 hover:text-white'
@@ -1711,7 +1711,7 @@ export function UnifiedMediaViewer({
             onClick={() => void toggleFullscreen()}
             aria-label={isFullscreen ? 'Esci da schermo intero (F)' : 'Schermo intero (F)'}
             title={isFullscreen ? 'Esci da schermo intero (F)' : 'Schermo intero (F)'}
-            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${
+            className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors sm:h-10 sm:w-10 ${
               isFullscreen
                 ? 'bg-[#2563EB]/25 text-white ring-1 ring-[#2563EB]'
                 : 'text-zinc-300 hover:bg-white/10 hover:text-white'
@@ -1728,7 +1728,7 @@ export function UnifiedMediaViewer({
             type="button"
             onClick={onClose}
             aria-label="Chiudi visualizzatore (ESC)"
-            className="flex h-10 w-10 items-center justify-center rounded-lg bg-white/10 text-zinc-100 transition-colors hover:bg-white/20"
+            className="flex h-9 w-9 items-center justify-center rounded-lg bg-white/10 text-zinc-100 transition-colors hover:bg-white/20 sm:h-10 sm:w-10"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -1806,7 +1806,7 @@ export function UnifiedMediaViewer({
             ) : (
               <div
                 className={`relative flex items-center justify-center ${
-                  isFullscreen ? 'h-screen w-screen' : 'max-h-full max-w-full'
+                  isFullscreen ? 'h-[100dvh] w-full' : 'h-full w-full sm:h-auto sm:w-auto max-h-full max-w-full'
                 }`}
               >
                 {videoError ? (
@@ -1913,8 +1913,8 @@ export function UnifiedMediaViewer({
                     }}
                     className={`${
                       isFullscreen
-                        ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
-                        : 'max-h-[calc(100vh-104px)] max-w-[94vw] rounded-lg shadow-2xl'
+                        ? 'h-[100dvh] w-full max-h-[100dvh] max-w-full rounded-none'
+                        : 'max-h-full max-w-full sm:max-h-[calc(100vh-104px)] sm:max-w-[94vw] rounded-lg shadow-2xl'
                     } ${hideCursor ? 'cursor-none' : 'cursor-pointer'} bg-black object-contain`}
                   />
                 )}
@@ -1950,7 +1950,7 @@ export function UnifiedMediaViewer({
             <div
               onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
               className={`relative flex items-center justify-center overflow-hidden ${
-                isFullscreen ? 'h-screen w-screen' : 'max-h-full max-w-full'
+                isFullscreen ? 'h-[100dvh] w-full' : 'h-full w-full sm:h-auto sm:w-auto max-h-full max-w-full'
               }`}
             >
               <img
@@ -1962,8 +1962,8 @@ export function UnifiedMediaViewer({
                 style={{ transform: `scale(${zoom})` }}
                 className={`${
                   isFullscreen
-                    ? 'h-screen w-screen max-h-screen max-w-screen rounded-none'
-                    : 'max-h-[calc(100vh-104px)] max-w-[94vw] rounded-lg shadow-2xl'
+                    ? 'h-[100dvh] w-full max-h-[100dvh] max-w-full rounded-none'
+                    : 'max-h-full max-w-full sm:max-h-[calc(100vh-104px)] sm:max-w-[94vw] rounded-lg shadow-2xl'
                 } object-contain transition-all duration-200 ease-out ${
                   hideCursor
                     ? 'cursor-none'
@@ -2007,7 +2007,7 @@ export function UnifiedMediaViewer({
             onMouseEnter={() => {
               if (!isFullscreenRef.current) setIsPointerInBottomZone(true);
             }}
-            className={`absolute inset-x-0 bottom-0 z-20 border-t border-white/[0.08] bg-gradient-to-t from-[#050507]/95 via-[#09090B]/92 to-[#09090B]/85 px-4 pb-3 pt-2.5 backdrop-blur-md transition-all duration-300 ease-out sm:px-6 ${
+            className={`absolute inset-x-0 bottom-0 z-20 border-t border-white/[0.08] bg-gradient-to-t from-[#050507]/95 via-[#09090B]/92 to-[#09090B]/85 px-3 pb-2.5 pt-2 backdrop-blur-md transition-all duration-300 ease-out sm:px-6 sm:pb-3 sm:pt-2.5 ${
               bottomDockVisible
                 ? 'translate-y-0 opacity-100 pointer-events-auto'
                 : 'translate-y-full opacity-0 pointer-events-none'
@@ -2069,7 +2069,7 @@ export function UnifiedMediaViewer({
             )}
 
             <div
-              className={`relative mx-auto flex max-w-4xl items-center gap-3 ${
+              className={`relative mx-auto flex max-w-4xl items-center gap-2 sm:gap-3 ${
                 showFilmstrip ? 'mb-2.5' : 'mb-0'
               }`}
             >
@@ -2229,8 +2229,8 @@ export function UnifiedMediaViewer({
                   </button>
                 </>
               ) : (
-                <div className="flex flex-1 items-center justify-between gap-4 text-xs text-zinc-400">
-                  <span>
+                <div className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs text-zinc-400 sm:gap-4">
+                  <span className="truncate">
                     {playbackOrderMode === 'repeat-one'
                       ? 'Ripetizione singolo contenuto attiva · usa ← / → per cambiare manualmente'
                       : autoAdvance
@@ -2343,16 +2343,26 @@ export function UnifiedMediaViewer({
           </div>
         </div>
 
-        {/* Slide-out EXIF, Codec & Stream Diagnostics Inspector */}
+        {/* Slide-out EXIF, Codec & Stream Diagnostics Inspector (floating overlay on <640px phones, docked on TV/desktop) */}
         {showInfo && (
           <aside
-            className={`w-80 shrink-0 overflow-y-auto border-l border-white/[0.08] bg-[#0D0D10] p-5 ${
+            className={`fixed inset-y-0 right-0 z-40 w-[min(86vw,320px)] overflow-y-auto border-l border-white/[0.08] bg-[#0D0D10] p-5 shadow-2xl sm:static sm:z-auto sm:w-80 sm:shrink-0 sm:shadow-none ${
               isFullscreen ? 'pt-20' : ''
             }`}
           >
-            <h3 className="font-display text-base font-semibold text-white">
-              Informazioni file
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-base font-semibold text-white">
+                Informazioni file
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowInfo(false)}
+                aria-label="Chiudi informazioni"
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-zinc-200 hover:bg-white/20 sm:hidden"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
             {item.description && (
               <p className="mt-2 text-xs leading-relaxed text-zinc-400">
                 {item.description}
