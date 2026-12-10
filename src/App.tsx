@@ -23,6 +23,8 @@ import { TopBar } from './components/TopBar';
 import { UnifiedMediaViewer } from './components/UnifiedMediaViewer';
 import { DEMO_ALBUMS, DEMO_ITEMS } from './data/demoLibrary';
 import {
+  authenticateWithApiKey,
+  authenticateWithPassword,
   fetchJellyfinLibraries,
   fetchJellyfinMediaItems,
   jellyfinCache,
@@ -40,6 +42,12 @@ import type {
   PlaybackStreamMode,
   SortMode,
 } from './types/media';
+import {
+  clearServerCredentials,
+  loadServerCredentials,
+  saveServerCredentials,
+  type SavedServerCredentials,
+} from './utils/credentialVault';
 import { importLocalMediaFiles } from './utils/localFiles';
 import {
   isBackKeyEvent,
@@ -131,8 +139,10 @@ export default function App() {
     initialPrefs.playbackOrderMode
   );
 
-  // Jellyfin active session (accessToken held strictly in memory)
+  // Jellyfin active session (accessToken held strictly in memory) + encrypted saved credentials
   const [session, setSession] = useState<JellyfinSession | null>(null);
+  const [savedCredentials, setSavedCredentials] = useState<SavedServerCredentials | null>(null);
+  const manualSessionActionRef = useRef(false);
 
   // Navigation & gallery state
   const [activeSection, setActiveSection] = useState<NavSection>('library');
@@ -220,6 +230,54 @@ export default function App() {
       setToastMsg((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
+
+  // Load saved encrypted server credentials & auto-reconnect on app startup
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const creds = await loadServerCredentials();
+      if (cancelled || !creds) return;
+      setSavedCredentials(creds);
+      if (creds.serverUrl) setSavedServerUrl(creds.serverUrl);
+      if (creds.username) setSavedUsername(creds.username);
+      if (!isStandaloneDirectTVApp() && creds.mode) {
+        setSavedMode(creds.mode);
+      }
+
+      if (manualSessionActionRef.current) return;
+      const effectiveMode: ConnectionMode = isStandaloneDirectTVApp()
+        ? 'direct'
+        : creds.mode || 'direct';
+
+      try {
+        let nextSession: JellyfinSession | null = null;
+        if (creds.authTab === 'apikey' && creds.serverUrl && creds.apiKey) {
+          nextSession = await authenticateWithApiKey(
+            creds.serverUrl,
+            creds.apiKey,
+            creds.username,
+            effectiveMode
+          );
+        } else if (creds.serverUrl && creds.username) {
+          nextSession = await authenticateWithPassword(
+            creds.serverUrl,
+            creds.username,
+            creds.password,
+            effectiveMode
+          );
+        }
+        if (!cancelled && nextSession && !manualSessionActionRef.current) {
+          setSession(nextSession);
+          showToast(`Connesso a ${nextSession.serverName}`);
+        }
+      } catch {
+        // Keep credentials pre-filled in Server panel if server is temporarily unreachable
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
   // Focus active sort option when dropdown opens & close on outside click
   useEffect(() => {
@@ -655,18 +713,31 @@ export default function App() {
             initialServerUrl={savedServerUrl}
             initialUsername={savedUsername}
             initialMode={savedMode}
-            onConnected={(nextSession, meta) => {
+            savedCredentials={savedCredentials}
+            onConnected={(nextSession, creds) => {
+              manualSessionActionRef.current = true;
               setSession(nextSession);
-              setSavedServerUrl(meta.serverUrl);
-              setSavedUsername(meta.username);
-              setSavedMode(meta.mode);
+              setSavedCredentials(creds);
+              setSavedServerUrl(creds.serverUrl);
+              setSavedUsername(creds.username);
+              setSavedMode(creds.mode);
+              void saveServerCredentials(creds);
               setActiveSection('library');
               showToast(`Connesso a ${nextSession.serverName}`);
             }}
             onDisconnect={() => {
+              manualSessionActionRef.current = true;
               jellyfinCache.clear();
               setSession(null);
               showToast('Disconnesso dal server Jellyfin.');
+            }}
+            onClearSavedCredentials={() => {
+              manualSessionActionRef.current = true;
+              setSavedCredentials(null);
+              setSavedServerUrl('');
+              setSavedUsername('');
+              void clearServerCredentials();
+              showToast('Credenziali salvate rimosse dal dispositivo.');
             }}
             onUseDemo={() => setActiveSection('library')}
           />
@@ -909,7 +980,7 @@ export default function App() {
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-nowrap items-center gap-2 sm:flex-wrap sm:gap-2.5">
                 {/* Search (OK to enter typing mode on TV; instant on click/tap) */}
                 <div className="relative min-w-0 flex-1 sm:w-56 sm:flex-none">
                   <Search
@@ -968,7 +1039,7 @@ export default function App() {
                       ref={sortMenuRef}
                       role="listbox"
                       aria-label="Scegli ordinamento"
-                      className="absolute right-0 top-full z-30 mt-1.5 min-w-[164px] rounded-xl border border-white/12 bg-[#141418] p-1 shadow-2xl"
+                      className="absolute right-0 top-full z-30 mt-1.5 min-w-[164px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overflow-y-auto rounded-xl border border-white/12 bg-[#141418] p-1 shadow-2xl"
                     >
                       {SORT_OPTIONS.map((opt) => {
                         const active = sortMode === opt.value;
@@ -1133,7 +1204,7 @@ export default function App() {
       {toastMsg && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-40 rounded-lg border border-white/15 bg-[#18181B] px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-xl"
+          className="fixed inset-x-4 bottom-5 z-40 rounded-lg border border-white/15 bg-[#18181B] px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-xl sm:inset-x-auto sm:right-5 sm:max-w-md"
         >
           {toastMsg}
         </div>

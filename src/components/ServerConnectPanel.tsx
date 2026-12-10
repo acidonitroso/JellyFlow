@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   LogOut,
   Server,
   ShieldCheck,
+  Trash2,
   User,
 } from 'lucide-react';
 import {
@@ -19,6 +20,7 @@ import {
   pingJellyfinServer,
 } from '../services/jellyfinApi';
 import type { ConnectionMode, JellyfinSession } from '../types/media';
+import type { SavedServerCredentials } from '../utils/credentialVault';
 import { isStandaloneDirectTVApp } from '../utils/tvNavigation';
 
 interface ServerConnectPanelProps {
@@ -26,8 +28,10 @@ interface ServerConnectPanelProps {
   initialServerUrl: string;
   initialUsername: string;
   initialMode: ConnectionMode;
-  onConnected: (session: JellyfinSession, rememberMeta: { serverUrl: string; username: string; mode: ConnectionMode }) => void;
+  savedCredentials: SavedServerCredentials | null;
+  onConnected: (session: JellyfinSession, saved: SavedServerCredentials) => void;
   onDisconnect: () => void;
+  onClearSavedCredentials: () => void;
   onUseDemo: () => void;
 }
 
@@ -36,19 +40,35 @@ export function ServerConnectPanel({
   initialServerUrl,
   initialUsername,
   initialMode,
+  savedCredentials,
   onConnected,
   onDisconnect,
+  onClearSavedCredentials,
   onUseDemo,
 }: ServerConnectPanelProps) {
   const isDirectOnlyTv = isStandaloneDirectTVApp();
-  const [serverUrl, setServerUrl] = useState(initialServerUrl);
+  const userEditedRef = useRef(false);
+  const [serverUrl, setServerUrl] = useState(savedCredentials?.serverUrl || initialServerUrl);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>(
-    isDirectOnlyTv ? 'direct' : initialMode
+    isDirectOnlyTv ? 'direct' : savedCredentials?.mode || initialMode
   );
-  const [authTab, setAuthTab] = useState<'password' | 'apikey'>('password');
-  const [username, setUsername] = useState(initialUsername);
-  const [password, setPassword] = useState('');
-  const [apiKey, setApiKey] = useState('');
+  const [authTab, setAuthTab] = useState<'password' | 'apikey'>(
+    savedCredentials?.authTab || 'password'
+  );
+  const [username, setUsername] = useState(savedCredentials?.username || initialUsername);
+  const [password, setPassword] = useState(savedCredentials?.password || '');
+  const [apiKey, setApiKey] = useState(savedCredentials?.apiKey || '');
+
+  // Hydrate fields when encrypted vault finishes loading asynchronously
+  useEffect(() => {
+    if (!savedCredentials || userEditedRef.current) return;
+    if (savedCredentials.serverUrl) setServerUrl(savedCredentials.serverUrl);
+    if (savedCredentials.username) setUsername(savedCredentials.username);
+    if (savedCredentials.password) setPassword(savedCredentials.password);
+    if (savedCredentials.apiKey) setApiKey(savedCredentials.apiKey);
+    if (savedCredentials.authTab) setAuthTab(savedCredentials.authTab);
+    if (!isDirectOnlyTv && savedCredentials.mode) setConnectionMode(savedCredentials.mode);
+  }, [savedCredentials, isDirectOnlyTv]);
 
   const [testing, setTesting] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -110,11 +130,12 @@ export function ServerConnectPanel({
       if (nextSession.connectionMode !== connectionMode) {
         setConnectionMode(nextSession.connectionMode);
       }
-      setPassword('');
-      setApiKey('');
       onConnected(nextSession, {
         serverUrl: clean,
-        username: nextSession.username,
+        username: authTab === 'password' ? username.trim() || nextSession.username : nextSession.username,
+        password: authTab === 'password' ? password : '',
+        apiKey: authTab === 'apikey' ? apiKey.trim() : '',
+        authTab,
         mode: nextSession.connectionMode,
       });
     } catch (err) {
@@ -183,7 +204,10 @@ export function ServerConnectPanel({
                       id="jf-server-url"
                       type="text"
                       value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
+                      onChange={(e) => {
+                        userEditedRef.current = true;
+                        setServerUrl(e.target.value);
+                      }}
                       placeholder="https://jellyfin.tuodominio.it oppure http://192.168.1.50:8096"
                       className="w-full rounded-lg border border-white/10 bg-[#09090B] py-2.5 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
                     />
@@ -307,7 +331,10 @@ export function ServerConnectPanel({
                         type="text"
                         required
                         value={username}
-                        onChange={(e) => setUsername(e.target.value)}
+                        onChange={(e) => {
+                          userEditedRef.current = true;
+                          setUsername(e.target.value);
+                        }}
                         placeholder="es. marco"
                         className="w-full rounded-lg border border-white/10 bg-[#09090B] py-2.5 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
                       />
@@ -329,7 +356,10 @@ export function ServerConnectPanel({
                         id="jf-password"
                         type="password"
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => {
+                          userEditedRef.current = true;
+                          setPassword(e.target.value);
+                        }}
                         placeholder="Password utente"
                         className="w-full rounded-lg border border-white/10 bg-[#09090B] py-2.5 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
                       />
@@ -350,7 +380,10 @@ export function ServerConnectPanel({
                       type="password"
                       required
                       value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
+                      onChange={(e) => {
+                        userEditedRef.current = true;
+                        setApiKey(e.target.value);
+                      }}
                       placeholder="Dashboard → Chiavi API"
                       className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-3 py-2.5 font-mono text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
                     />
@@ -366,7 +399,10 @@ export function ServerConnectPanel({
                       id="jf-api-user"
                       type="text"
                       value={username}
-                      onChange={(e) => setUsername(e.target.value)}
+                      onChange={(e) => {
+                        userEditedRef.current = true;
+                        setUsername(e.target.value);
+                      }}
                       placeholder="Primo utente se vuoto"
                       className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
                     />
@@ -400,6 +436,23 @@ export function ServerConnectPanel({
                 >
                   Esplora la libreria demo
                 </button>
+                {savedCredentials && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      userEditedRef.current = true;
+                      setServerUrl('');
+                      setUsername('');
+                      setPassword('');
+                      setApiKey('');
+                      onClearSavedCredentials();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-3.5 py-2.5 text-xs font-medium text-zinc-400 transition-colors hover:border-rose-400/40 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Dimentica credenziali</span>
+                  </button>
+                )}
               </div>
             </form>
           </div>
@@ -438,10 +491,10 @@ export function ServerConnectPanel({
               </div>
               <div className="border-t border-white/[0.06] pt-4">
                 <dt className="font-medium text-zinc-100">
-                  Credenziali solo in memoria
+                  Accesso ricordato e protetto sul dispositivo
                 </dt>
                 <dd className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Password e token di sessione restano esclusivamente in memoria attiva e non vengono mai salvati in chiaro nel browser.
+                  Indirizzo del server, nome utente e password vengono salvati cifrati sul dispositivo (Portachiavi Windows, Android Keystore o archivio cifrato AES-GCM) per riconnettersi automaticamente ad ogni avvio, eliminabili in qualsiasi momento.
                 </dd>
               </div>
             </dl>

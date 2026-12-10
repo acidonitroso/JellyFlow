@@ -316,12 +316,19 @@ if (fs.existsSync(mainActivityPath)) {
   const mainActivitySource = `package com.jellyflow.tv;
 
 import android.app.UiModeManager;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
@@ -330,12 +337,99 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 public class MainActivity extends BridgeActivity {
+    private static final String VAULT_PREFS = "jellyflow_secure_vault";
+    private static final String VAULT_ENTRY = "server_creds_v1";
+    private static final String KEYSTORE_ALIAS = "jellyflow_vault_aes_key";
+    private boolean vaultBridgeRegistered = false;
+
     private boolean isTelevisionDevice() {
         UiModeManager uiModeManager = (UiModeManager) getSystemService(UI_MODE_SERVICE);
         return uiModeManager != null
             && uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
+    private SecretKey getOrCreateVaultKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            KeyStore.SecretKeyEntry entry = (KeyStore.SecretKeyEntry) ks.getEntry(KEYSTORE_ALIAS, null);
+            if (entry != null) {
+                return entry.getSecretKey();
+            }
+        }
+        KeyGenerator keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build();
+        keyGen.init(spec);
+        return keyGen.generateKey();
+    }
+
+    private class AndroidVaultBridge {
+        @JavascriptInterface
+        public void save(String jsonPayload) {
+            if (jsonPayload == null || jsonPayload.length() > 4096) return;
+            try {
+                SharedPreferences prefs = getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    SecretKey key = getOrCreateVaultKey();
+                    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                    cipher.init(Cipher.ENCRYPT_MODE, key);
+                    byte[] iv = cipher.getIV();
+                    byte[] encrypted = cipher.doFinal(jsonPayload.getBytes(StandardCharsets.UTF_8));
+                    String encoded = "v1:"
+                        + Base64.encodeToString(iv, Base64.NO_WRAP)
+                        + ":"
+                        + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+                    prefs.edit().putString(VAULT_ENTRY, encoded).apply();
+                }
+            } catch (Exception ignored) {
+                // Fallback handled on JS side if KeyStore is unavailable
+            }
+        }
+
+        @JavascriptInterface
+        public String load() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE);
+                String stored = prefs.getString(VAULT_ENTRY, "");
+                if (stored == null || !stored.startsWith("v1:")) return "";
+                String[] parts = stored.split(":", 3);
+                if (parts.length != 3 || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return "";
+                byte[] iv = Base64.decode(parts[1], Base64.NO_WRAP);
+                byte[] ciphertext = Base64.decode(parts[2], Base64.NO_WRAP);
+                SecretKey key = getOrCreateVaultKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                byte[] plain = cipher.doFinal(ciphertext);
+                return new String(plain, StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clear() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE);
+                prefs.edit().remove(VAULT_ENTRY).apply();
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
     }
 
     @Override
@@ -383,6 +477,10 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             settings.setDomStorageEnabled(true);
+            if (!vaultBridgeRegistered) {
+                webView.addJavascriptInterface(new AndroidVaultBridge(), "JellyflowAndroidVault");
+                vaultBridgeRegistered = true;
+            }
             if (!isTelevisionDevice()) {
                 settings.setUseWideViewPort(true);
                 settings.setLoadWithOverviewMode(true);

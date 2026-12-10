@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, safeStorage, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -330,7 +330,77 @@ async function createWindow() {
   });
 }
 
+function getCredentialsFilePath() {
+  const userDataDir = path.resolve(app.getPath('userData'));
+  const target = path.resolve(userDataDir, 'jellyflow-credentials.enc');
+  if (!target.startsWith(userDataDir + path.sep)) {
+    throw new Error('Percorso credenziali non valido.');
+  }
+  return target;
+}
+
+function isAllowedIpcSender(event) {
+  const url = event?.senderFrame?.url || '';
+  return url.startsWith('http://127.0.0.1:');
+}
+
+function registerCredentialIpc() {
+  ipcMain.handle('jellyflow:credentials:load', (event) => {
+    if (!isAllowedIpcSender(event)) return null;
+    try {
+      const filePath = getCredentialsFilePath();
+      if (!fs.existsSync(filePath)) return null;
+      const rawBuf = fs.readFileSync(filePath);
+      if (!rawBuf.length) return null;
+      if (rawBuf[0] === 0x01 && safeStorage.isEncryptionAvailable()) {
+        const json = safeStorage.decryptString(rawBuf.subarray(1));
+        return JSON.parse(json);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('jellyflow:credentials:save', (event, payload) => {
+    if (!isAllowedIpcSender(event)) return false;
+    if (!payload || typeof payload !== 'object') return false;
+    if (!safeStorage.isEncryptionAvailable()) return false;
+    try {
+      const sanitized = {
+        serverUrl: typeof payload.serverUrl === 'string' ? payload.serverUrl.trim().slice(0, 512) : '',
+        username: typeof payload.username === 'string' ? payload.username.slice(0, 256) : '',
+        password: typeof payload.password === 'string' ? payload.password.slice(0, 512) : '',
+        apiKey: typeof payload.apiKey === 'string' ? payload.apiKey.slice(0, 512) : '',
+        authTab: payload.authTab === 'apikey' ? 'apikey' : 'password',
+        mode: payload.mode === 'proxy' ? 'proxy' : 'direct',
+      };
+      const json = JSON.stringify(sanitized);
+      const filePath = getCredentialsFilePath();
+      const encrypted = safeStorage.encryptString(json);
+      fs.writeFileSync(filePath, Buffer.concat([Buffer.from([0x01]), encrypted]), { mode: 0o600 });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('jellyflow:credentials:clear', (event) => {
+    if (!isAllowedIpcSender(event)) return false;
+    try {
+      const filePath = getCredentialsFilePath();
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  registerCredentialIpc();
   void createWindow();
 
   app.on('activate', () => {
