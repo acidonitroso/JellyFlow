@@ -331,6 +331,7 @@ import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -436,6 +437,22 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        // Intercept Android hardware Back & edge-swipe Back gesture across TV and smartphones:
+        // forward to the web app for in-app navigation and NEVER finish/exit the app
+        // (exiting happens exclusively via the system Home button).
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (bridge != null && bridge.getWebView() != null) {
+                    WebView webView = bridge.getWebView();
+                    webView.post(() -> webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('jellyflow-android-back'));",
+                        null
+                    ));
+                }
+            }
+        });
 
         // Apply safe-area padding for status bar, camera cutout, and gesture nav bar
         // ONLY on Android smartphones/tablets — Android TV remains 100% untouched.

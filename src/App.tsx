@@ -457,8 +457,42 @@ export default function App() {
       }
     };
 
+    const handleAndroidBack = () => {
+      if (sortMenuOpenRef.current) {
+        setSortMenuOpen(false);
+        sortBtnRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      if (isSearchEditingRef.current) {
+        setIsSearchEditing(false);
+        searchInputRef.current?.blur();
+        return;
+      }
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (isEditableElement(active) || active instanceof HTMLSelectElement)
+      ) {
+        active.blur();
+        return;
+      }
+      if (session && activeSection === 'library' && jfBreadcrumbs.length > 1) {
+        setJfBreadcrumbs((prev) => prev.slice(0, -1));
+        return;
+      }
+      if (activeSection !== 'library') {
+        setActiveSection('library');
+        return;
+      }
+      // At root library screen on Android: stay in the app (exit only via Home button)
+    };
+
     window.addEventListener('keydown', handleRemoteKeyDown);
-    return () => window.removeEventListener('keydown', handleRemoteKeyDown);
+    window.addEventListener('jellyflow-android-back', handleAndroidBack);
+    return () => {
+      window.removeEventListener('keydown', handleRemoteKeyDown);
+      window.removeEventListener('jellyflow-android-back', handleAndroidBack);
+    };
   }, [viewerIndex, session, activeSection, jfBreadcrumbs.length]);
 
   // Load Jellyfin libraries when connected

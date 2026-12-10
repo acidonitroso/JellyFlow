@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  ArrowLeft,
+  ArrowRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -1093,7 +1095,7 @@ export function UnifiedMediaViewer({
   }, []);
 
   const handleSeek = useCallback(
-    (rawNextSec: number, fromRemote = false) => {
+    (rawNextSec: number, fromRemote = false, pauseVideo = fromRemote) => {
       if (!item) return;
       const effectiveDur =
         duration > 0
@@ -1107,7 +1109,7 @@ export function UnifiedMediaViewer({
 
       setCurrentTime(nextSec);
       seekingUntilRef.current = Date.now() + 750;
-      if (fromRemote) {
+      if (pauseVideo) {
         if (isPlayingRef.current) {
           isPlayingRef.current = false;
           setIsPlaying(false);
@@ -1115,6 +1117,8 @@ export function UnifiedMediaViewer({
         if (videoRef.current && !videoRef.current.paused) {
           videoRef.current.pause();
         }
+      }
+      if (fromRemote) {
         showSeekBadge(
           effectiveDur > 0
             ? `${formatDuration(nextSec)} / ${formatDuration(effectiveDur)}`
@@ -1210,7 +1214,7 @@ export function UnifiedMediaViewer({
   );
 
   const stepSeekByDelta = useCallback(
-    (deltaSec: number) => {
+    (deltaSec: number, pauseVideo = true) => {
       const now = Date.now();
       const baseTime =
         pendingSeekRef.current && now - pendingSeekRef.current.ts < 1200
@@ -1220,7 +1224,7 @@ export function UnifiedMediaViewer({
       const maxTarget = effectiveDur > 1 ? effectiveDur - 0.5 : Math.max(0, baseTime + deltaSec);
       const target = Math.max(0, Math.min(maxTarget, baseTime + deltaSec));
       pendingSeekRef.current = { target, ts: now };
-      handleSeek(target, true);
+      handleSeek(target, true, pauseVideo);
     },
     [currentTime, duration, item?.durationSec, handleSeek]
   );
@@ -1302,9 +1306,12 @@ export function UnifiedMediaViewer({
         return;
       }
 
-      // Back button (Escape / Backspace / Android Back / LG webOS 461)
-      if (isBackKeyEvent(e)) {
-        e.preventDefault();
+      const performViewerBack = () => {
+        const curActive =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const curInBottomDock = Boolean(curActive && bottomDockRef.current?.contains(curActive));
+        const curInTopToolbar = Boolean(curActive && topToolbarRef.current?.contains(curActive));
+
         if (isRemoteSeekArmedRef.current) {
           setIsRemoteSeekArmed(false);
           showSeekBadge('Spostamento terminato');
@@ -1318,14 +1325,14 @@ export function UnifiedMediaViewer({
           setShowInfo(false);
           return;
         }
-        if (inBottomDock || isBottomPeeking) {
+        if (curInBottomDock || isBottomPeeking) {
           setIsBottomPeeking(false);
           setIsPointerInBottomZone(false);
-          activeEl?.blur();
+          curActive?.blur();
           return;
         }
-        if (inTopToolbar) {
-          activeEl?.blur();
+        if (curInTopToolbar) {
+          curActive?.blur();
           return;
         }
         if (isFullscreenRef.current) {
@@ -1333,6 +1340,12 @@ export function UnifiedMediaViewer({
           return;
         }
         onClose();
+      };
+
+      // Back button (Escape / Backspace / Android Back / LG webOS 461)
+      if (isBackKeyEvent(e)) {
+        e.preventDefault();
+        performViewerBack();
         return;
       }
 
@@ -1515,8 +1528,33 @@ export function UnifiedMediaViewer({
       }
     };
 
+    const handleAndroidBack = () => {
+      if (isRemoteSeekArmedRef.current) {
+        setIsRemoteSeekArmed(false);
+        showSeekBadge('Spostamento terminato');
+        return;
+      }
+      if (showStreamMenu) {
+        setShowStreamMenu(false);
+        return;
+      }
+      if (showInfo) {
+        setShowInfo(false);
+        return;
+      }
+      if (isFullscreenRef.current) {
+        void toggleFullscreen();
+        return;
+      }
+      onClose();
+    };
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('jellyflow-android-back', handleAndroidBack);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('jellyflow-android-back', handleAndroidBack);
+    };
   }, [
     goNext,
     goPrev,
@@ -2183,6 +2221,23 @@ export function UnifiedMediaViewer({
                 showFilmstrip ? 'mb-2.5' : 'mb-0'
               }`}
             >
+              {isVideo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stepSeekByDelta(-5, false);
+                    peekBottomDock(4500);
+                  }}
+                  aria-label="-5s"
+                  className="flex h-9 w-9 shrink-0 flex-col items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <span className="font-mono text-[10px] font-semibold leading-none tabular-nums">
+                    5
+                  </span>
+                  <ArrowLeft className="-mt-0.5 h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+
               <button
                 ref={playToggleBtnRef}
                 type="button"
@@ -2196,6 +2251,23 @@ export function UnifiedMediaViewer({
                   <Play className="ml-0.5 h-4 w-4 fill-current" aria-hidden="true" />
                 )}
               </button>
+
+              {isVideo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stepSeekByDelta(5, false);
+                    peekBottomDock(4500);
+                  }}
+                  aria-label="+5s"
+                  className="flex h-9 w-9 shrink-0 flex-col items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <span className="font-mono text-[10px] font-semibold leading-none tabular-nums">
+                    5
+                  </span>
+                  <ArrowRight className="-mt-0.5 h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
 
               {isVideo ? (
                 <>
