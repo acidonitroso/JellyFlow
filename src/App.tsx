@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
+  ChevronDown,
   ChevronRight,
   FolderOpen,
   Grid2x2,
@@ -42,12 +44,19 @@ import { importLocalMediaFiles } from './utils/localFiles';
 import {
   isBackKeyEvent,
   isEditableElement,
+  isOkKeyEvent,
   isStandaloneDirectTVApp,
   moveSpatialFocus,
   triggerWebOSBack,
 } from './utils/tvNavigation';
 
 const PREFS_KEY = 'jellyflow_prefs_v1';
+
+const SORT_OPTIONS: Array<{ value: SortMode; label: string }> = [
+  { value: 'date-desc', label: 'Più recenti' },
+  { value: 'date-asc', label: 'Meno recenti' },
+  { value: 'name-asc', label: 'Nome A–Z' },
+];
 
 interface StoredPrefs {
   serverUrl: string;
@@ -83,7 +92,20 @@ function loadPrefs(): StoredPrefs {
       parsed.playbackOrderMode === 'shuffle'
         ? parsed.playbackOrderMode
         : defaults.playbackOrderMode;
-    return { ...defaults, ...parsed, playbackOrderMode: validOrder };
+    const rawPhotoDuration = Number(parsed.photoDurationSec);
+    const validPhotoDuration =
+      Number.isFinite(rawPhotoDuration) &&
+      rawPhotoDuration >= 5 &&
+      rawPhotoDuration <= 30 &&
+      rawPhotoDuration % 5 === 0
+        ? rawPhotoDuration
+        : defaults.photoDurationSec;
+    return {
+      ...defaults,
+      ...parsed,
+      photoDurationSec: validPhotoDuration,
+      playbackOrderMode: validOrder,
+    };
   } catch {
     return defaults;
   }
@@ -136,7 +158,18 @@ export default function App() {
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  // TV-friendly OK-to-enter states for Search input & Sort dropdown
+  const [isSearchEditing, setIsSearchEditing] = useState(false);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const sortBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sortMenuRef = useRef<HTMLDivElement | null>(null);
+  const isSearchEditingRef = useRef(isSearchEditing);
+  const sortMenuOpenRef = useRef(sortMenuOpen);
+  isSearchEditingRef.current = isSearchEditing;
+  sortMenuOpenRef.current = sortMenuOpen;
 
   // Persist non-sensitive UI preferences
   useEffect(() => {
@@ -188,15 +221,134 @@ export default function App() {
     }, 3200);
   }, []);
 
+  // Focus active sort option when dropdown opens & close on outside click
+  useEffect(() => {
+    if (!sortMenuOpen) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const selected =
+        sortMenuRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]') ||
+        sortMenuRef.current?.querySelector<HTMLButtonElement>('button');
+      selected?.focus({ preventScroll: true });
+    });
+    const handleOutsidePointer = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !sortBtnRef.current?.contains(target) &&
+        !sortMenuRef.current?.contains(target)
+      ) {
+        setSortMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutsidePointer);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('pointerdown', handleOutsidePointer);
+    };
+  }, [sortMenuOpen]);
+
   // Spatial D-Pad & TV Remote Back navigation when the viewer modal is closed
   useEffect(() => {
     if (viewerIndex !== null) return;
 
     const handleRemoteKeyDown = (e: KeyboardEvent) => {
       const target = e.target;
+
+      // 1. Custom Sort dropdown menu open: trap arrows cleanly inside options until OK or Back
+      if (sortMenuOpenRef.current) {
+        if (isBackKeyEvent(e)) {
+          e.preventDefault();
+          setSortMenuOpen(false);
+          sortBtnRef.current?.focus({ preventScroll: true });
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (sortMenuRef.current) {
+            moveSpatialFocus(e.key === 'ArrowDown' ? 'down' : 'up', sortMenuRef.current);
+          }
+          return;
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          return;
+        }
+        if (isOkKeyEvent(e) && e.keyCode === 23) {
+          const activeBtn = document.activeElement;
+          if (activeBtn instanceof HTMLButtonElement && sortMenuRef.current?.contains(activeBtn)) {
+            e.preventDefault();
+            activeBtn.click();
+          }
+        }
+        return;
+      }
+
+      // 2. Library Search input: arrows pass freely over it; enter typing mode ONLY on OK (or click/tap)
+      if (target === searchInputRef.current) {
+        if (!isSearchEditingRef.current) {
+          if (isOkKeyEvent(e)) {
+            e.preventDefault();
+            setIsSearchEditing(true);
+            window.requestAnimationFrame(() => {
+              const inp = searchInputRef.current;
+              if (inp) {
+                inp.focus({ preventScroll: true });
+                const len = inp.value.length;
+                try {
+                  inp.setSelectionRange(len, len);
+                } catch {
+                  // ignore unsupported selection range
+                }
+              }
+            });
+            return;
+          }
+          if (
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown' ||
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight'
+          ) {
+            e.preventDefault();
+            const dir =
+              e.key === 'ArrowUp'
+                ? 'up'
+                : e.key === 'ArrowDown'
+                ? 'down'
+                : e.key === 'ArrowLeft'
+                ? 'left'
+                : 'right';
+            moveSpatialFocus(dir, document);
+            return;
+          }
+        } else {
+          if (isBackKeyEvent(e) || isOkKeyEvent(e)) {
+            e.preventDefault();
+            setIsSearchEditing(false);
+            return;
+          }
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            return;
+          }
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            setIsSearchEditing(false);
+            moveSpatialFocus(e.key === 'ArrowUp' ? 'up' : 'down', document);
+            return;
+          }
+        }
+      }
+
+      // 3. Sort dropdown trigger button: open menu ONLY when OK is pressed (arrows glide past)
+      if (target === sortBtnRef.current && isOkKeyEvent(e)) {
+        e.preventDefault();
+        setSortMenuOpen(true);
+        return;
+      }
+
       const inEditable = isEditableElement(target);
 
-      // Inside <select>, let native arrow keys choose options
+      // Inside any other <select>, let native arrow keys choose options
       if (target instanceof HTMLSelectElement) {
         if (isBackKeyEvent(e)) {
           e.preventDefault();
@@ -230,7 +382,7 @@ export default function App() {
         e.key === 'ArrowLeft' ||
         e.key === 'ArrowRight'
       ) {
-        // Inside text inputs, allow Left/Right cursor editing; Up/Down moves to adjacent form fields
+        // Inside other text inputs (e.g. server login form), allow Left/Right cursor editing
         if (inEditable && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
           return;
         }
@@ -758,33 +910,96 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {/* Search */}
+                {/* Search (OK to enter typing mode on TV; instant on click/tap) */}
                 <div className="relative min-w-0 flex-1 sm:w-56 sm:flex-none">
                   <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500"
+                    className={`pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 transition-colors ${
+                      isSearchEditing ? 'text-[#60A5FA]' : 'text-zinc-500'
+                    }`}
                     aria-hidden="true"
                   />
                   <input
+                    ref={searchInputRef}
                     type="search"
                     value={searchQuery}
+                    readOnly={!isSearchEditing}
+                    inputMode={isSearchEditing ? 'search' : 'none'}
+                    onPointerDown={() => setIsSearchEditing(true)}
+                    onBlur={() => setIsSearchEditing(false)}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Cerca titolo o luogo..."
-                    aria-label="Cerca nella libreria"
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#111114] py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-[#2563EB] focus:outline-none"
+                    aria-label="Cerca nella libreria (premi OK per scrivere)"
+                    className={`w-full rounded-lg border bg-[#111114] py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none transition-all ${
+                      isSearchEditing
+                        ? 'border-[#60A5FA] ring-2 ring-[#2563EB]/40'
+                        : 'border-white/[0.08] focus:border-[#2563EB]'
+                    }`}
                   />
                 </div>
 
-                {/* Sort Select */}
-                <select
-                  value={sortMode}
-                  onChange={(e) => setSortMode(e.target.value as SortMode)}
-                  aria-label="Ordina contenuti"
-                  className="rounded-lg border border-white/[0.08] bg-[#111114] px-3 py-2 text-xs font-medium text-zinc-200 focus:border-[#2563EB] focus:outline-none"
-                >
-                  <option value="date-desc">Più recenti</option>
-                  <option value="date-asc">Meno recenti</option>
-                  <option value="name-asc">Nome A–Z</option>
-                </select>
+                {/* TV-Friendly Sort Dropdown (arrows glide over; OK or click opens options) */}
+                <div className="relative shrink-0">
+                  <button
+                    ref={sortBtnRef}
+                    type="button"
+                    onClick={() => setSortMenuOpen((open) => !open)}
+                    aria-haspopup="listbox"
+                    aria-expanded={sortMenuOpen}
+                    aria-label="Ordina contenuti (premi OK per aprire)"
+                    className={`inline-flex items-center gap-2 rounded-lg border bg-[#111114] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:text-white focus:outline-none whitespace-nowrap ${
+                      sortMenuOpen
+                        ? 'border-[#60A5FA] ring-2 ring-[#2563EB]/40 text-white'
+                        : 'border-white/[0.08] focus:border-[#2563EB]'
+                    }`}
+                  >
+                    <span>
+                      {SORT_OPTIONS.find((opt) => opt.value === sortMode)?.label ?? 'Più recenti'}
+                    </span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 text-zinc-400 transition-transform duration-150 ${
+                        sortMenuOpen ? 'rotate-180 text-white' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {sortMenuOpen && (
+                    <div
+                      ref={sortMenuRef}
+                      role="listbox"
+                      aria-label="Scegli ordinamento"
+                      className="absolute right-0 top-full z-30 mt-1.5 min-w-[164px] rounded-xl border border-white/12 bg-[#141418] p-1 shadow-2xl"
+                    >
+                      {SORT_OPTIONS.map((opt) => {
+                        const active = sortMode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="option"
+                            aria-checked={active}
+                            aria-selected={active}
+                            onClick={() => {
+                              setSortMode(opt.value);
+                              setSortMenuOpen(false);
+                              sortBtnRef.current?.focus({ preventScroll: true });
+                            }}
+                            className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                              active
+                                ? 'bg-[#2563EB]/20 text-white'
+                                : 'text-zinc-300 hover:bg-white/[0.06] hover:text-white'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <Check className="h-3.5 w-3.5 text-[#60A5FA]" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 {/* Grid Density Control */}
                 <div

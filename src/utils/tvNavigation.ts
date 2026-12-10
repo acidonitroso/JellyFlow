@@ -50,9 +50,14 @@ export function isStandaloneDirectTVApp(): boolean {
 export function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  if (tag === 'TEXTAREA' || target.isContentEditable) return true;
+  if (tag === 'TEXTAREA') {
+    return !(target as HTMLTextAreaElement).readOnly;
+  }
+  if (target.isContentEditable) return true;
   if (tag === 'INPUT') {
-    const type = (target as HTMLInputElement).type;
+    const input = target as HTMLInputElement;
+    if (input.readOnly) return false;
+    const type = input.type;
     return type !== 'range' && type !== 'button' && type !== 'checkbox' && type !== 'radio';
   }
   return false;

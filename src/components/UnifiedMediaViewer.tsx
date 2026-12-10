@@ -72,7 +72,7 @@ interface UnifiedMediaViewerProps {
 type ActiveEngine = 'direct' | 'hls' | 'transcode';
 
 const SPEED_OPTIONS = [0.5, 1, 1.5, 2];
-const PHOTO_DURATION_OPTIONS = [3, 5, 8];
+const PHOTO_DURATION_OPTIONS = [5, 10, 15, 20, 25, 30];
 const PLAYBACK_ORDER_CYCLE: PlaybackOrderMode[] = [
   'repeat-all',
   'repeat-one',
@@ -248,6 +248,11 @@ export function UnifiedMediaViewer({
       isScrubbing ||
       isBottomPeeking ||
       isRemoteSeekArmed;
+
+  const fsChromeVisibleRef = useRef(fsChromeVisible);
+  const bottomDockVisibleRef = useRef(bottomDockVisible);
+  fsChromeVisibleRef.current = fsChromeVisible;
+  bottomDockVisibleRef.current = bottomDockVisible;
 
   const clearFsHideTimer = useCallback(() => {
     if (fsHideTimerRef.current !== null) {
@@ -426,8 +431,73 @@ export function UnifiedMediaViewer({
     [wakeFsChrome]
   );
 
-  // Touch swipe tracking
-  const touchStartX = useRef<number | null>(null);
+  // Touch swipe & center-tap tracking
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastTouchEndAtRef = useRef<number>(0);
+
+  const toggleCenterToolbars = useCallback(() => {
+    if (isFullscreenRef.current) {
+      if (fsChromeVisibleRef.current) {
+        clearFsHideTimer();
+        setFsChromeVisible(false);
+        setIsPointerInBottomZone(false);
+        setIsBottomPeeking(false);
+      } else {
+        wakeFsChrome(4500);
+      }
+      return;
+    }
+    if (
+      bottomDockVisibleRef.current &&
+      !isScrubbingRef.current &&
+      !showStreamMenuRef.current
+    ) {
+      if (bottomPeekTimerRef.current !== null) {
+        window.clearTimeout(bottomPeekTimerRef.current);
+        bottomPeekTimerRef.current = null;
+      }
+      setIsBottomPeeking(false);
+      setIsPointerInBottomZone(false);
+    } else {
+      peekBottomDock(4500);
+    }
+  }, [clearFsHideTimer, peekBottomDock, wakeFsChrome]);
+
+  const handleStageClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (Date.now() - lastTouchEndAtRef.current < 550) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        !target ||
+        bottomDockRef.current?.contains(target) ||
+        topToolbarRef.current?.contains(target) ||
+        target.closest('button, input, select, a, [role="button"]')
+      ) {
+        return;
+      }
+      toggleCenterToolbars();
+    },
+    [toggleCenterToolbars]
+  );
+
+  const handleMediaVideoClick = useCallback(
+    (e?: React.MouseEvent) => {
+      // Touch taps are handled cleanly by the container touch handler to toggle toolbars without accidental pause
+      if (Date.now() - lastTouchEndAtRef.current < 550) return;
+      e?.stopPropagation();
+      if (isFullscreenRef.current && !fsChromeVisibleRef.current) {
+        wakeFsChrome(4500);
+        return;
+      }
+      setIsPlaying((p) => !p);
+      if (isFullscreenRef.current) {
+        wakeFsChrome(4500);
+      } else {
+        peekBottomDock(4000);
+      }
+    },
+    [peekBottomDock, wakeFsChrome]
+  );
 
   const isVideo = item?.kind === 'video';
   const isDemoVideo = isVideo && item.origin === 'demo' && !item.videoDirectUrl;
@@ -1040,6 +1110,13 @@ export function UnifiedMediaViewer({
       setCurrentTime(nextSec);
       seekingUntilRef.current = Date.now() + 750;
       if (fromRemote) {
+        if (isPlayingRef.current) {
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+        }
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
+        }
         showSeekBadge(
           effectiveDur > 0
             ? `${formatDuration(nextSec)} / ${formatDuration(effectiveDur)}`
@@ -1372,15 +1449,42 @@ export function UnifiedMediaViewer({
         e.preventDefault();
         goPrev();
       } else if (isOkKeyEvent(e) && inRangeSlider) {
-        // TV Remote OK/Center button toggles seek-lock mode on the video timeline scrubber
+        // TV Remote OK/Center button pauses video to seek with ← / →, then resumes playback on second OK
         e.preventDefault();
         peekBottomDock(7000);
         if (isRemoteSeekArmedRef.current) {
           setIsRemoteSeekArmed(false);
-          showSeekBadge('Posizione confermata');
+          isPlayingRef.current = true;
+          setIsPlaying(true);
+          if (
+            isJellyfinVideo &&
+            effectiveEngine === 'transcode' &&
+            transcodeSeekTimerRef.current !== null &&
+            item &&
+            pendingSeekRef.current
+          ) {
+            window.clearTimeout(transcodeSeekTimerRef.current);
+            transcodeSeekTimerRef.current = null;
+            setTranscodeOffsetState({
+              itemId: item.id,
+              offsetSec: Math.floor(pendingSeekRef.current.target),
+            });
+          } else if (
+            videoRef.current &&
+            videoRef.current.paused &&
+            videoRef.current.readyState >= 1
+          ) {
+            safePlayVideo(videoRef.current);
+          }
+          showSeekBadge('Riproduzione ripresa');
         } else {
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
+          }
           setIsRemoteSeekArmed(true);
-          showSeekBadge('Usa ← / → per spostarti · OK per confermare');
+          showSeekBadge('In pausa · ← / → per spostarti · OK per riprendere');
         }
       } else if (isOkKeyEvent(e) && !inBottomDock && !inTopToolbar) {
         // TV Remote OK/Center button toggles Play/Pause when focused on stage
@@ -1429,6 +1533,9 @@ export function UnifiedMediaViewer({
     showInfo,
     showStreamMenu,
     isBottomPeeking,
+    isJellyfinVideo,
+    effectiveEngine,
+    safePlayVideo,
     wakeFsChrome,
     toggleFullscreen,
     cyclePlaybackOrderMode,
@@ -1530,20 +1637,64 @@ export function UnifiedMediaViewer({
         hideCursor ? 'cursor-none' : ''
       }`}
       onMouseMove={handleContainerMouseMove}
-      onMouseDown={() => {
-        if (isFullscreenRef.current) wakeFsChrome(2800);
+      onMouseDown={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (
+          isFullscreenRef.current &&
+          target &&
+          (topToolbarRef.current?.contains(target) || bottomDockRef.current?.contains(target))
+        ) {
+          wakeFsChrome(4500);
+        }
       }}
       onTouchStart={(e) => {
-        touchStartX.current = e.touches[0]?.clientX ?? null;
-        if (isFullscreenRef.current) wakeFsChrome(3200);
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (topToolbarRef.current?.contains(target) || bottomDockRef.current?.contains(target))
+        ) {
+          if (isFullscreenRef.current) {
+            wakeFsChrome(4500);
+          } else if (bottomDockVisibleRef.current) {
+            peekBottomDock(4500);
+          }
+          touchStartRef.current = null;
+          return;
+        }
+        if (
+          target &&
+          target.closest('aside, button, input, select, a, [role="button"]')
+        ) {
+          touchStartRef.current = null;
+          return;
+        }
+        const t = e.touches[0];
+        if (t) {
+          touchStartRef.current = {
+            x: t.clientX,
+            y: t.clientY,
+            time: Date.now(),
+          };
+        }
       }}
       onTouchEnd={(e) => {
-        if (touchStartX.current === null || zoom > 1) return;
-        const endX = e.changedTouches[0]?.clientX ?? touchStartX.current;
-        const delta = endX - touchStartX.current;
-        if (delta < -50) goNext();
-        if (delta > 50) goPrev();
-        touchStartX.current = null;
+        lastTouchEndAtRef.current = Date.now();
+        const start = touchStartRef.current;
+        touchStartRef.current = null;
+        if (!start) return;
+        const t = e.changedTouches[0];
+        if (!t) return;
+        const dx = t.clientX - start.x;
+        const dy = t.clientY - start.y;
+        const dist = Math.hypot(dx, dy);
+        if (zoom <= 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          if (dx < 0) goNext();
+          else goPrev();
+          return;
+        }
+        if (dist < 18 && Date.now() - start.time < 450) {
+          toggleCenterToolbars();
+        }
       }}
     >
       {/* Top continuous progress hairline */}
@@ -1608,56 +1759,6 @@ export function UnifiedMediaViewer({
         </div>
 
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onToggleAutoAdvance}
-            title="Avanzamento automatico tra foto e video"
-            className={`inline-flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:h-10 sm:px-3 ${
-              autoAdvance
-                ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
-                : 'border-white/10 bg-[#141418] text-zinc-400 hover:text-zinc-100'
-            }`}
-          >
-            <ListVideo className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">
-              {autoAdvance ? 'Sequenza attiva' : 'Sequenza off'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={cyclePlaybackOrderMode}
-            title={PLAYBACK_ORDER_META[playbackOrderMode].title}
-            aria-label={PLAYBACK_ORDER_META[playbackOrderMode].title}
-            className={`inline-flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:h-10 sm:px-3 ${
-              playbackOrderMode !== 'repeat-all'
-                ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
-                : 'border-white/10 bg-[#141418] text-zinc-200 hover:border-white/25 hover:text-white'
-            }`}
-          >
-            {playbackOrderMode === 'shuffle' ? (
-              <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : playbackOrderMode === 'repeat-one' ? (
-              <Repeat1 className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span className="hidden md:inline">
-              {PLAYBACK_ORDER_META[playbackOrderMode].label}
-            </span>
-          </button>
-
-          {autoAdvance && playbackOrderMode !== 'repeat-one' && (
-            <button
-              type="button"
-              onClick={cyclePhotoDuration}
-              title="Durata di permanenza sulle foto"
-              className="hidden h-10 items-center rounded-lg border border-white/10 bg-[#141418] px-2.5 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white lg:inline-flex whitespace-nowrap shrink-0"
-            >
-              Foto {photoDurationSec}s
-            </button>
-          )}
-
           {!isVideo && (
             <div className="hidden items-center gap-1 sm:flex">
               <button
@@ -1741,14 +1842,7 @@ export function UnifiedMediaViewer({
           ref={stageRef}
           onMouseMove={handleStageMouseMove}
           onMouseLeave={handleStageMouseLeave}
-          onTouchEnd={(e) => {
-            if (isFullscreenRef.current) return;
-            const touchY = e.changedTouches[0]?.clientY;
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (typeof touchY === 'number' && rect.bottom - touchY <= 120) {
-              peekBottomDock(3500);
-            }
-          }}
+          onClick={handleStageClick}
           className={`relative flex flex-1 items-center justify-center overflow-clip ${
             isFullscreen ? 'p-0' : 'p-3 sm:p-5'
           }`}
@@ -1797,7 +1891,7 @@ export function UnifiedMediaViewer({
                   setDuration(dur);
                 }}
                 onEnded={handleVideoEnded}
-                onTogglePlay={() => setIsPlaying((p) => !p)}
+                onTogglePlay={handleMediaVideoClick}
                 expanded
                 immersive={isFullscreen}
                 hideCursor={hideCursor}
@@ -1846,12 +1940,26 @@ export function UnifiedMediaViewer({
                     ref={videoRef}
                     poster={item.thumbnailUrl || undefined}
                     playsInline
-                    autoPlay
+                    autoPlay={isPlaying}
                     muted={muted}
-                    onClick={() => setIsPlaying((p) => !p)}
+                    onClick={handleMediaVideoClick}
+                    onPlay={(e) => {
+                      if (!isPlayingRef.current) {
+                        e.currentTarget.pause();
+                      }
+                    }}
                     onLoadedMetadata={(e) => {
                       const v = e.currentTarget;
-                      if (forceStartZeroRef.current && resumeTimeRef.current <= 0.5 && v.currentTime > 0.25) {
+                      if (resumeTimeRef.current > 0.5) {
+                        try {
+                          v.currentTime = resumeTimeRef.current;
+                        } catch {
+                          // ignore if not seekable yet
+                        }
+                        if (!isPlayingRef.current) {
+                          resumeTimeRef.current = 0;
+                        }
+                      } else if (forceStartZeroRef.current && v.currentTime > 0.25) {
                         try {
                           v.currentTime = 0;
                         } catch {
@@ -2015,7 +2123,7 @@ export function UnifiedMediaViewer({
           >
             {/* Dedicated Full-Width Video Scrubber Row (requires OK press on TV remote to unlock Left/Right seek) */}
             {isVideo && (
-              <div className="mx-auto mb-2.5 flex max-w-4xl items-center gap-3">
+              <div className="mx-auto mb-2.5 flex max-w-5xl items-center gap-3">
                 <span className="w-11 shrink-0 font-mono text-xs tabular-nums text-zinc-300">
                   {formatDuration(currentTime)}
                 </span>
@@ -2069,7 +2177,7 @@ export function UnifiedMediaViewer({
             )}
 
             <div
-              className={`relative mx-auto flex max-w-4xl items-center gap-2 sm:gap-3 ${
+              className={`relative mx-auto flex max-w-5xl flex-wrap items-center gap-1.5 sm:flex-nowrap sm:gap-2 ${
                 showFilmstrip ? 'mb-2.5' : 'mb-0'
               }`}
             >
@@ -2090,16 +2198,16 @@ export function UnifiedMediaViewer({
               {isVideo ? (
                 <>
                   <div className="flex flex-1 items-center gap-2 text-xs text-zinc-400 min-w-0">
-                    <span className="hidden sm:inline truncate text-zinc-400">
+                    <span className="hidden xl:inline truncate text-zinc-400">
                       {isPlaying ? 'In riproduzione' : 'In pausa'}
                     </span>
                     {playbackOrderMode === 'repeat-one' ? (
-                      <span className="hidden md:inline truncate text-zinc-500">
+                      <span className="hidden xl:inline truncate text-zinc-500">
                         · Ripetizione singolo attiva
                       </span>
                     ) : (
                       nextItem && (
-                        <span className="hidden md:inline truncate text-zinc-500">
+                        <span className="hidden xl:inline truncate text-zinc-500">
                           · Prossimo{playbackOrderMode === 'shuffle' ? ' (casuale)' : ''}:{' '}
                           {nextItem.kind === 'video' ? 'Video' : 'Foto'} — {nextItem.title}
                         </span>
@@ -2114,7 +2222,7 @@ export function UnifiedMediaViewer({
                         type="button"
                         onClick={() => setShowStreamMenu((v) => !v)}
                         title="Seleziona modalità flusso (Auto / Direct / HLS / MP4) e traccia audio"
-                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs transition-colors whitespace-nowrap ${
+                        className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2 font-mono text-xs transition-colors whitespace-nowrap sm:px-2.5 ${
                           showStreamMenu
                             ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
                             : 'border-white/10 text-zinc-300 hover:border-white/25 hover:text-white'
@@ -2122,9 +2230,15 @@ export function UnifiedMediaViewer({
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
-                          {preferredStreamMode === 'auto'
-                            ? `Auto (${engineShortLabel})`
-                            : engineShortLabel}
+                          {preferredStreamMode === 'auto' ? (
+                            <>
+                              <span className="hidden sm:inline">Auto (</span>
+                              {engineShortLabel}
+                              <span className="hidden sm:inline">)</span>
+                            </>
+                          ) : (
+                            engineShortLabel
+                          )}
                         </span>
                       </button>
 
@@ -2207,7 +2321,7 @@ export function UnifiedMediaViewer({
                     type="button"
                     onClick={cyclePlaybackRate}
                     title="Velocità di riproduzione"
-                    className="rounded-md border border-white/10 px-2 py-1 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white shrink-0"
+                    className="inline-flex h-9 items-center rounded-lg border border-white/10 px-2 font-mono text-xs tabular-nums text-zinc-300 transition-colors hover:border-white/25 hover:text-white shrink-0"
                   >
                     {playbackRate}x
                   </button>
@@ -2229,27 +2343,80 @@ export function UnifiedMediaViewer({
                   </button>
                 </>
               ) : (
-                <div className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs text-zinc-400 sm:gap-4">
-                  <span className="truncate">
+                <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-zinc-400">
+                  <span className="hidden lg:inline truncate">
                     {playbackOrderMode === 'repeat-one'
-                      ? 'Ripetizione singolo contenuto attiva · usa ← / → per cambiare manualmente'
+                      ? 'Ripetizione singolo attiva'
                       : autoAdvance
                       ? isPlaying
-                        ? `Foto in vista · passaggio automatico al prossimo elemento tra ${Math.max(
+                        ? `Prossimo tra ${Math.max(
                             1,
                             Math.ceil(photoDurationSec * (1 - photoProgress))
                           )}s`
-                        : 'Sequenza in pausa · premi Spazio per riprendere'
-                      : 'Navigazione manuale · usa le frecce ← / → per foto e video consecutivi'}
+                        : 'Sequenza in pausa'
+                      : 'Navigazione manuale'}
                   </span>
-                  {nextItem && (
-                    <span className="hidden sm:inline truncate text-zinc-500">
-                      Prossimo{playbackOrderMode === 'shuffle' ? ' (casuale)' : ''}:{' '}
-                      {nextItem.kind === 'video' ? 'Video' : 'Foto'} — {nextItem.title}
-                    </span>
-                  )}
                 </div>
               )}
+
+              {/* Playback Sequence Controls inline with Filmstrip Toggle */}
+              <button
+                type="button"
+                onClick={onToggleAutoAdvance}
+                title="Avanzamento automatico tra foto e video"
+                aria-label={autoAdvance ? 'Sequenza attiva' : 'Sequenza off'}
+                className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap sm:px-2.5 ${
+                  autoAdvance
+                    ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                    : 'border-white/10 bg-[#141418] text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <ListVideo className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden md:inline">
+                  {autoAdvance ? 'Sequenza attiva' : 'Sequenza off'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={cyclePlaybackOrderMode}
+                title={PLAYBACK_ORDER_META[playbackOrderMode].title}
+                aria-label={PLAYBACK_ORDER_META[playbackOrderMode].title}
+                className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap sm:px-2.5 ${
+                  playbackOrderMode !== 'repeat-all'
+                    ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                    : 'border-white/10 bg-[#141418] text-zinc-200 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                {playbackOrderMode === 'shuffle' ? (
+                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : playbackOrderMode === 'repeat-one' ? (
+                  <Repeat1 className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">
+                  {PLAYBACK_ORDER_META[playbackOrderMode].label}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={cyclePhotoDuration}
+                title={
+                  autoAdvance && playbackOrderMode !== 'repeat-one'
+                    ? 'Durata foto: 5s–30s (step 5s)'
+                    : 'Durata foto: 5s–30s (attiva con sequenza automatica)'
+                }
+                aria-label={`Durata foto ${photoDurationSec} secondi`}
+                className={`inline-flex h-9 shrink-0 items-center rounded-lg border px-2 font-mono text-xs tabular-nums transition-colors whitespace-nowrap sm:px-2.5 ${
+                  autoAdvance && playbackOrderMode !== 'repeat-one'
+                    ? 'border-white/15 bg-[#141418] text-zinc-200 hover:border-white/30 hover:text-white'
+                    : 'border-white/10 bg-[#141418]/60 text-zinc-500 hover:border-white/20 hover:text-zinc-300'
+                }`}
+              >
+                Foto {photoDurationSec}s
+              </button>
 
               {/* Toggle Bottom Filmstrip Visibility */}
               <button
