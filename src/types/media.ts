@@ -26,9 +26,14 @@ export interface MediaExif {
   focalLength?: string;
   videoCodec?: string;
   videoBitDepth?: number;
+  videoProfile?: string;
+  pixelFormat?: string;
+  videoRange?: string;
+  videoRangeType?: string;
   audioCodec?: string;
   audioChannels?: number;
   container?: string;
+  fileExtension?: string;
   bitrateMbps?: string;
   fps?: number;
   fileSizeMb?: string;

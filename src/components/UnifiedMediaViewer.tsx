@@ -155,6 +155,8 @@ export function UnifiedMediaViewer({
   const transcodeSeekTimerRef = useRef<number | null>(null);
   const seekBadgeTimerRef = useRef<number | null>(null);
   const seekVerifyTimerRef = useRef<number | null>(null);
+  const startupWatchdogRef = useRef<number | null>(null);
+  const triggerPlaybackFallbackRef = useRef<(reason: string) => void>(() => {});
   const fsHideTimerRef = useRef<number | null>(null);
   const fsJustEnteredUntilRef = useRef<number>(0);
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -533,6 +535,7 @@ export function UnifiedMediaViewer({
         recommendedMode: 'direct' as ActiveEngine,
         reason: '',
         needsTranscode: false,
+        forceVideoTranscode: false,
       };
     }
     return analyzeCodecCompatibility(item, activeAudioTrack?.codec);
@@ -581,7 +584,8 @@ export function UnifiedMediaViewer({
         item.mediaSourceId,
         activeAudioTrack?.index,
         transcodeOffsetSec,
-        visitNonce
+        visitNonce,
+        codecDecision.forceVideoTranscode
       );
     }
     return {
@@ -598,6 +602,7 @@ export function UnifiedMediaViewer({
     activeAudioTrack?.index,
     transcodeOffsetSec,
     visitNonce,
+    codecDecision.forceVideoTranscode,
   ]);
 
   const activeStreamUrl = useMemo(() => {
@@ -663,6 +668,12 @@ export function UnifiedMediaViewer({
         const name = err instanceof Error ? err.name : '';
         // AbortError happens transiently when a new load supersedes an earlier play(); never pause for it
         if (name === 'AbortError') return;
+        if (name === 'NotSupportedError') {
+          triggerPlaybackFallbackRef.current(
+            'Formato non supportato nativamente: passaggio automatico a flusso compatibile'
+          );
+          return;
+        }
         if (name === 'NotAllowedError' && !video.muted) {
           video.muted = true;
           mutedRef.current = true;
@@ -670,6 +681,12 @@ export function UnifiedMediaViewer({
           setAutoplayMutedNotice(true);
           void video.play().catch((retryErr: unknown) => {
             const retryName = retryErr instanceof Error ? retryErr.name : '';
+            if (retryName === 'NotSupportedError') {
+              triggerPlaybackFallbackRef.current(
+                'Formato non supportato nativamente: passaggio automatico a flusso compatibile'
+              );
+              return;
+            }
             if (retryName !== 'AbortError') {
               setIsPlaying(false);
             }
@@ -895,6 +912,14 @@ export function UnifiedMediaViewer({
     },
     [item, isJellyfinVideo, effectiveEngine, resolvedStreamUrls]
   );
+  triggerPlaybackFallbackRef.current = triggerPlaybackFallback;
+
+  const clearStartupWatchdog = useCallback(() => {
+    if (startupWatchdogRef.current !== null) {
+      window.clearTimeout(startupWatchdogRef.current);
+      startupWatchdogRef.current = null;
+    }
+  }, []);
 
   // Attach HLS.js or direct/transcode source to the <video> element
   useEffect(() => {
@@ -903,6 +928,7 @@ export function UnifiedMediaViewer({
     if (!video) return;
 
     setIsBuffering(true);
+    clearStartupWatchdog();
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -912,8 +938,28 @@ export function UnifiedMediaViewer({
     const caps = getBrowserCodecCapabilities();
     const initialStartPos = resumeTimeRef.current > 0.5 ? resumeTimeRef.current : 0;
 
+    // Watchdog: if Direct Play (e.g. MOV with EOF moov atom) or HLS hangs without decoding a frame, escalate automatically
+    if (isJellyfinVideo && effectiveEngine !== 'transcode') {
+      const timeoutMs = effectiveEngine === 'direct' ? 6500 : 15000;
+      startupWatchdogRef.current = window.setTimeout(() => {
+        startupWatchdogRef.current = null;
+        if (!isPlayingRef.current) return;
+        const v = videoRef.current;
+        if (!v) return;
+        const hasDecodedVideoFrame = v.readyState >= 2 && v.videoWidth > 0;
+        if (!hasDecodedVideoFrame) {
+          triggerPlaybackFallbackRef.current(
+            effectiveEngine === 'direct'
+              ? 'Avvio Direct Play troppo lento o incompatibile: passaggio automatico a HLS'
+              : 'Avvio HLS non riuscito in tempo utile: passaggio automatico a transcode MP4'
+          );
+        }
+      }, timeoutMs);
+    }
+
     if (effectiveEngine === 'hls') {
       if (Hls.isSupported()) {
+        let mediaErrorRecoveries = 0;
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
@@ -921,6 +967,23 @@ export function UnifiedMediaViewer({
           backBufferLength: 20,
           // Explicit 0 prevents hls.js from jumping to the live/tail edge of finished Jellyfin HLS playlists
           startPosition: initialStartPos,
+          xhrSetup: (xhr, url) => {
+            // Ensure Jellyfin sub-playlists/segments in direct mode carry api_key without triggering CORS preflight
+            if (
+              session &&
+              session.connectionMode === 'direct' &&
+              session.accessToken &&
+              url.startsWith(session.serverUrl) &&
+              !/[?&]api_key=/i.test(url)
+            ) {
+              const sep = url.includes('?') ? '&' : '?';
+              xhr.open(
+                'GET',
+                `${url}${sep}api_key=${encodeURIComponent(session.accessToken)}`,
+                true
+              );
+            }
+          },
         });
         hlsRef.current = hls;
         hls.loadSource(activeStreamUrl);
@@ -940,10 +1003,15 @@ export function UnifiedMediaViewer({
 
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (
+            data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+            mediaErrorRecoveries < 1
+          ) {
+            mediaErrorRecoveries += 1;
             hls.recoverMediaError();
             return;
           }
+          clearStartupWatchdog();
           hls.destroy();
           hlsRef.current = null;
           triggerPlaybackFallback(
@@ -952,6 +1020,7 @@ export function UnifiedMediaViewer({
         });
 
         return () => {
+          clearStartupWatchdog();
           hls.destroy();
           hlsRef.current = null;
           video.pause();
@@ -972,12 +1041,14 @@ export function UnifiedMediaViewer({
         }
         safePlayVideo(video);
         return () => {
+          clearStartupWatchdog();
           video.pause();
           video.removeAttribute('src');
           video.load();
         };
       }
 
+      clearStartupWatchdog();
       triggerPlaybackFallback(
         'HLS non supportato dal browser: passaggio automatico a MP4'
       );
@@ -997,6 +1068,7 @@ export function UnifiedMediaViewer({
     safePlayVideo(video);
 
     return () => {
+      clearStartupWatchdog();
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -1010,8 +1082,11 @@ export function UnifiedMediaViewer({
     visitNonce,
     isVideo,
     isDemoVideo,
+    isJellyfinVideo,
+    session,
     activeStreamUrl,
     effectiveEngine,
+    clearStartupWatchdog,
     safePlayVideo,
     triggerPlaybackFallback,
   ]);
@@ -2030,10 +2105,42 @@ export function UnifiedMediaViewer({
                       }
                     }}
                     onCanPlay={(e) => {
+                      const v = e.currentTarget;
+                      if (
+                        isJellyfinVideo &&
+                        effectiveEngine !== 'transcode' &&
+                        v.videoWidth === 0
+                      ) {
+                        clearStartupWatchdog();
+                        triggerPlaybackFallback(
+                          effectiveEngine === 'direct'
+                            ? 'Traccia video non decodificata in Direct Play: passaggio automatico a HLS H.264'
+                            : 'Traccia video non decodificata in HLS: passaggio automatico a transcode MP4'
+                        );
+                        return;
+                      }
+                      clearStartupWatchdog();
                       setIsBuffering(false);
-                      safePlayVideo(e.currentTarget);
+                      safePlayVideo(v);
                     }}
-                    onPlaying={() => setIsBuffering(false)}
+                    onPlaying={(e) => {
+                      const v = e.currentTarget;
+                      if (
+                        isJellyfinVideo &&
+                        effectiveEngine !== 'transcode' &&
+                        v.videoWidth === 0
+                      ) {
+                        clearStartupWatchdog();
+                        triggerPlaybackFallback(
+                          effectiveEngine === 'direct'
+                            ? 'Solo audio decodificato in Direct Play: passaggio automatico a HLS H.264'
+                            : 'Solo audio decodificato in HLS: passaggio automatico a transcode MP4'
+                        );
+                        return;
+                      }
+                      clearStartupWatchdog();
+                      setIsBuffering(false);
+                    }}
                     onWaiting={() => setIsBuffering(true)}
                     onTimeUpdate={(e) => {
                       if (Date.now() < seekingUntilRef.current) return;
@@ -2053,9 +2160,13 @@ export function UnifiedMediaViewer({
                     }}
                     onEnded={handleVideoEnded}
                     onError={() => {
-                      if (effectiveEngine !== 'hls') {
+                      // Escalate Direct, Transcode, and native HLS errors (hls.js handles its own fatal errors)
+                      if (effectiveEngine !== 'hls' || !hlsRef.current) {
+                        clearStartupWatchdog();
                         triggerPlaybackFallback(
-                          'Errore di decodifica diretta: passaggio automatico a flusso compatibile'
+                          effectiveEngine === 'hls'
+                            ? 'Errore stream HLS nativo: passaggio automatico a transcode MP4'
+                            : 'Errore di decodifica diretta: passaggio automatico a flusso compatibile'
                         );
                       }
                     }}

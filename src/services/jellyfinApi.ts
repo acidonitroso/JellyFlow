@@ -434,7 +434,8 @@ export function buildJellyfinVideoStreamUrls(
   mediaSourceId?: string,
   audioStreamIndex?: number,
   transcodeStartSec = 0,
-  sessionNonce = 0
+  sessionNonce = 0,
+  forceVideoTranscode = false
 ): VideoStreamUrlSet {
   const deviceId = getOrCreateDeviceId();
   const safeStartSec = Math.max(0, Math.floor(transcodeStartSec));
@@ -448,13 +449,16 @@ export function buildJellyfinVideoStreamUrls(
       : '';
   const startTicksParam =
     safeStartSec > 0 ? `&StartTimeTicks=${safeStartSec * 10_000_000}` : '';
+  const videoCopyParam = forceVideoTranscode
+    ? '&AllowVideoStreamCopy=false'
+    : '';
 
   const directUrl = buildMediaEndpointUrl(
     session,
     `/Videos/${encodeURIComponent(itemId)}/stream?static=true${sourceParam}`
   );
 
-  // Jellyfin adaptive HLS playlist (remuxes H.264 when compatible or transcodes to H.264/AAC stereo)
+  // Jellyfin adaptive HLS playlist (remuxes compatible 8-bit H.264 or transcodes MOV/HEVC/10-bit/HDR/ProRes to 8-bit H.264 + AAC stereo)
   const hlsUrl = buildMediaEndpointUrl(
     session,
     `/Videos/${encodeURIComponent(
@@ -463,10 +467,10 @@ export function buildJellyfinVideoStreamUrls(
       deviceId
     )}&PlaySessionId=${encodeURIComponent(
       playSessionId
-    )}&VideoCodec=h264&AudioCodec=aac&VideoBitrate=16000000&AudioBitrate=256000&MaxWidth=3840&TranscodingMaxAudioChannels=2&SegmentContainer=ts&BreakOnNonKeyFrames=true${sourceParam}${audioParam}`
+    )}&VideoCodec=h264&AudioCodec=aac&VideoBitrate=16000000&AudioBitrate=256000&MaxWidth=3840&MaxVideoBitDepth=8&Profile=high&Level=51&RequireAvc=true&TranscodingMaxAudioChannels=2&SegmentContainer=ts&BreakOnNonKeyFrames=true${videoCopyParam}${sourceParam}${audioParam}`
   );
 
-  // Progressive MP4 fallback (supports server-side seeking via StartTimeTicks)
+  // Progressive MP4 universal safety-net fallback (forces full 8-bit H.264/AAC re-encode, never copies broken MOV/codec streams)
   const transcodeUrl = buildMediaEndpointUrl(
     session,
     `/Videos/${encodeURIComponent(
@@ -475,7 +479,7 @@ export function buildJellyfinVideoStreamUrls(
       deviceId
     )}&PlaySessionId=${encodeURIComponent(
       playSessionId
-    )}&VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&VideoBitrate=12000000&AudioBitrate=192000&TranscodingMaxAudioChannels=2${sourceParam}${audioParam}${startTicksParam}`
+    )}&VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&MaxVideoBitDepth=8&Profile=high&Level=41&VideoBitrate=12000000&AudioBitrate=192000&TranscodingMaxAudioChannels=2&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&EnableAutoStreamCopy=false${sourceParam}${audioParam}${startTicksParam}`
   );
 
   return { directUrl, hlsUrl, transcodeUrl };
@@ -502,21 +506,30 @@ interface JellyfinItemDto {
   ExposureTime?: number;
   IsoSpeedRating?: number;
   FocalLength?: number;
+  Path?: string;
   MediaSources?: Array<{
     Id?: string;
+    Path?: string;
     Container?: string;
     Size?: number;
     Bitrate?: number;
+    DefaultAudioStreamIndex?: number | null;
     MediaStreams?: Array<{
       Index?: number;
       Type?: string;
       Codec?: string;
+      Profile?: string;
+      PixelFormat?: string;
+      VideoRange?: string;
+      VideoRangeType?: string;
       Language?: string;
       DisplayTitle?: string;
       Title?: string;
       Channels?: number;
+      SampleRate?: number;
       BitDepth?: number;
       IsDefault?: boolean;
+      IsExternal?: boolean;
       Width?: number;
       Height?: number;
       AverageFrameRate?: number;
@@ -606,7 +619,7 @@ export async function fetchJellyfinMediaItems(
     SortBy: sortBy,
     SortOrder: sortOrder,
     Fields:
-      'MediaSources,MediaStreams,Width,Height,DateCreated,PremiereDate,Overview,UserData,CameraMake,CameraModel,ExposureTime,FocalLength,Aperture,IsoSpeedRating',
+      'Path,MediaSources,MediaStreams,Width,Height,DateCreated,PremiereDate,Overview,UserData,CameraMake,CameraModel,ExposureTime,FocalLength,Aperture,IsoSpeedRating',
     StartIndex: String(params.startIndex ?? 0),
     Limit: String(params.limit ?? 150),
     EnableImageTypes: 'Primary',
@@ -662,10 +675,49 @@ export async function fetchJellyfinMediaItems(
 
     const source = dto.MediaSources?.[0];
     const streams = source?.MediaStreams || [];
-    const videoStream = streams.find((s) => s.Type === 'Video');
-    const audioStreams = streams.filter((s) => s.Type === 'Audio');
+    const videoStreamsList = streams.filter(
+      (s) => s.Type === 'Video' && !s.IsExternal
+    );
+    const validVideoStreams = videoStreamsList.filter(
+      (s) =>
+        (typeof s.Width !== 'number' || s.Width > 0) &&
+        (typeof s.Height !== 'number' || s.Height > 0)
+    );
+    const videoPool =
+      validVideoStreams.length > 0 ? validVideoStreams : videoStreamsList;
+    const videoStream =
+      videoPool.find((s) => (s.Codec || '').toLowerCase() !== 'mjpeg') ||
+      videoPool[0] ||
+      streams.find((s) => s.Type === 'Video');
+
+    // Ignore ghost/corrupted audio streams with 0 channels or 0 Hz sample rate (common in old camera MPG/MOV/AVI files)
+    const audioStreams = streams.filter(
+      (s) =>
+        s.Type === 'Audio' &&
+        (typeof s.Channels !== 'number' || s.Channels > 0) &&
+        (typeof s.SampleRate !== 'number' || s.SampleRate > 0)
+    );
+    const defaultFromSource =
+      typeof source?.DefaultAudioStreamIndex === 'number'
+        ? audioStreams.find((s) => s.Index === source.DefaultAudioStreamIndex)
+        : undefined;
     const primaryAudio =
-      audioStreams.find((s) => s.IsDefault) || audioStreams[0];
+      defaultFromSource ||
+      audioStreams.find((s) => s.IsDefault) ||
+      audioStreams[0];
+
+    const rawPath = source?.Path || dto.Path || '';
+    const extMatch = rawPath.match(/\.([a-zA-Z0-9]{2,6})(?:$|[?#])/);
+    const fileExtension = extMatch ? extMatch[1].toUpperCase() : undefined;
+    const rawContainer = source?.Container?.toUpperCase();
+    // FFprobe often reports "MOV,MP4,M4A,3GP,3G2,MJ2" for both .mp4 and .mov; prefer the real file extension when available
+    const resolvedContainer =
+      fileExtension &&
+      (!rawContainer ||
+        rawContainer.includes(',') ||
+        rawContainer === 'QUICKTIME')
+        ? fileExtension
+        : rawContainer || fileExtension;
 
     const audioTracks: AudioTrackInfo[] = audioStreams.map((s, idx) => ({
       index: typeof s.Index === 'number' ? s.Index : idx + 1,
@@ -681,7 +733,9 @@ export async function fetchJellyfinMediaItems(
       language: s.Language,
       codec: (s.Codec || 'unknown').toUpperCase(),
       channels: s.Channels,
-      isDefault: s.IsDefault,
+      isDefault:
+        Boolean(s.IsDefault) ||
+        Boolean(primaryAudio && s.Index === primaryAudio.Index),
     }));
 
     const width = videoStream?.Width || dto.Width || (isVideo ? 1920 : 1600);
@@ -738,9 +792,14 @@ export async function fetchJellyfinMediaItems(
         focalLength: dto.FocalLength ? `${Math.round(dto.FocalLength)} mm` : undefined,
         videoCodec: videoStream?.Codec?.toUpperCase(),
         videoBitDepth: videoStream?.BitDepth,
+        videoProfile: videoStream?.Profile,
+        pixelFormat: videoStream?.PixelFormat,
+        videoRange: videoStream?.VideoRange,
+        videoRangeType: videoStream?.VideoRangeType,
         audioCodec: primaryAudio?.Codec?.toUpperCase(),
         audioChannels: primaryAudio?.Channels,
-        container: source?.Container?.toUpperCase(),
+        container: resolvedContainer,
+        fileExtension,
         bitrateMbps: source?.Bitrate
           ? `${(source.Bitrate / 1_000_000).toFixed(1)} Mbps`
           : undefined,
