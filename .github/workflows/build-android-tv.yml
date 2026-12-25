@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-android-tv:
@@ -58,10 +58,21 @@ jobs:
           mkdir -p release-android
           cp android/app/build/outputs/apk/debug/app-debug.apk release-android/JellyFlow-AndroidTV-1.0.0.apk
 
-      - name: Upload Android TV APK artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: JellyFlow-AndroidTV-APK
-          path: release-android/JellyFlow-AndroidTV-1.0.0.apk
-          if-no-files-found: error
-          retention-days: 30
+      - name: Publish Android APK to GitHub Release (latest)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "JellyFlow Latest Builds" \
+              --notes "Ultima build automatica di JellyFlow (Windows EXE, Android APK, LG webOS IPK)." \
+              --target "${{ github.ref_name }}" || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload latest release-android/JellyFlow-AndroidTV-1.0.0.apk --clobber; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
