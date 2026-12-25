@@ -691,20 +691,48 @@ export async function fetchJellyfinMediaItems(
       streams.find((s) => s.Type === 'Video');
 
     // Ignore ghost/corrupted audio streams with 0 channels or 0 Hz sample rate (common in old camera MPG/MOV/AVI files)
-    const audioStreams = streams.filter(
+    const validAudioStreams = streams.filter(
       (s) =>
         s.Type === 'Audio' &&
         (typeof s.Channels !== 'number' || s.Channels > 0) &&
         (typeof s.SampleRate !== 'number' || s.SampleRate > 0)
     );
+    const isExternalAudioStream = (s: (typeof validAudioStreams)[number]) =>
+      Boolean(s.IsExternal) ||
+      /\b(esterno|external)\b/i.test(s.DisplayTitle || '');
+    const isDefaultTaggedAudio = (s: (typeof validAudioStreams)[number]) =>
+      Boolean(s.IsDefault) ||
+      /\b(predefinito|default)\b/i.test(s.DisplayTitle || '');
+
+    // Always prefer embedded (internal) audio tracks over external sidecar tracks ("Esterno")
+    const internalAudioStreams = validAudioStreams.filter(
+      (s) => !isExternalAudioStream(s)
+    );
+    const externalAudioStreams = validAudioStreams.filter((s) =>
+      isExternalAudioStream(s)
+    );
+    const preferredAudioPool =
+      internalAudioStreams.length > 0
+        ? internalAudioStreams
+        : externalAudioStreams;
+
     const defaultFromSource =
       typeof source?.DefaultAudioStreamIndex === 'number'
-        ? audioStreams.find((s) => s.Index === source.DefaultAudioStreamIndex)
+        ? preferredAudioPool.find(
+            (s) => s.Index === source.DefaultAudioStreamIndex
+          )
         : undefined;
     const primaryAudio =
+      preferredAudioPool.find((s) => isDefaultTaggedAudio(s)) ||
       defaultFromSource ||
-      audioStreams.find((s) => s.IsDefault) ||
-      audioStreams[0];
+      preferredAudioPool[0];
+
+    // Keep internal embedded tracks first (with primaryAudio at the top) and external tracks last
+    const orderedAudioStreams = [
+      ...(primaryAudio ? [primaryAudio] : []),
+      ...internalAudioStreams.filter((s) => s !== primaryAudio),
+      ...externalAudioStreams.filter((s) => s !== primaryAudio),
+    ];
 
     const rawPath = source?.Path || dto.Path || '';
     const extMatch = rawPath.match(/\.([a-zA-Z0-9]{2,6})(?:$|[?#])/);
@@ -719,7 +747,7 @@ export async function fetchJellyfinMediaItems(
         ? fileExtension
         : rawContainer || fileExtension;
 
-    const audioTracks: AudioTrackInfo[] = audioStreams.map((s, idx) => ({
+    const audioTracks: AudioTrackInfo[] = orderedAudioStreams.map((s, idx) => ({
       index: typeof s.Index === 'number' ? s.Index : idx + 1,
       title:
         s.DisplayTitle ||
@@ -733,9 +761,7 @@ export async function fetchJellyfinMediaItems(
       language: s.Language,
       codec: (s.Codec || 'unknown').toUpperCase(),
       channels: s.Channels,
-      isDefault:
-        Boolean(s.IsDefault) ||
-        Boolean(primaryAudio && s.Index === primaryAudio.Index),
+      isDefault: Boolean(primaryAudio && s.Index === primaryAudio.Index),
     }));
 
     const width = videoStream?.Width || dto.Width || (isVideo ? 1920 : 1600);

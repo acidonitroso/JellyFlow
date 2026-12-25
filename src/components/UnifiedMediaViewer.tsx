@@ -541,7 +541,7 @@ export function UnifiedMediaViewer({
     return analyzeCodecCompatibility(item, activeAudioTrack?.codec);
   }, [item, isVideo, activeAudioTrack?.codec]);
 
-  // Determine the effective playback engine (Auto smart probe, manual override, or runtime fallback)
+  // Determine the effective playback engine: always try Direct Play first in Auto mode, escalating to HLS/Transcode only on failure
   const effectiveEngine: ActiveEngine = useMemo(() => {
     if (!isJellyfinVideo) return 'direct';
     if (fallbackEngine) return fallbackEngine;
@@ -556,14 +556,13 @@ export function UnifiedMediaViewer({
     ) {
       return 'hls';
     }
-    return codecDecision.recommendedMode;
+    return 'direct';
   }, [
     isJellyfinVideo,
     fallbackEngine,
     preferredStreamMode,
     selectedAudioIndex,
     item?.audioTracks,
-    codecDecision.recommendedMode,
   ]);
 
   const transcodeOffsetSec =
@@ -940,7 +939,7 @@ export function UnifiedMediaViewer({
 
     // Watchdog: if Direct Play (e.g. MOV with EOF moov atom) or HLS hangs without decoding a frame, escalate automatically
     if (isJellyfinVideo && effectiveEngine !== 'transcode') {
-      const timeoutMs = effectiveEngine === 'direct' ? 6500 : 15000;
+      const timeoutMs = 15000;
       startupWatchdogRef.current = window.setTimeout(() => {
         startupWatchdogRef.current = null;
         if (!isPlayingRef.current) return;
@@ -1707,7 +1706,7 @@ export function UnifiedMediaViewer({
     nextItem &&
     nextItem.kind === 'video' &&
     nextItem.videoDirectUrl &&
-    !analyzeCodecCompatibility(nextItem).needsTranscode
+    (preferredStreamMode === 'auto' || preferredStreamMode === 'direct')
       ? nextItem.videoDirectUrl
       : null;
 
@@ -1736,7 +1735,7 @@ export function UnifiedMediaViewer({
     fallbackReason ||
     (preferredStreamMode !== 'auto'
       ? `Modalità impostata manualmente (${engineShortLabel})`
-      : codecDecision.reason);
+      : 'Direct Play predefinito (passa automaticamente alla transcodifica se il video non si avvia)');
 
   return (
     <div
