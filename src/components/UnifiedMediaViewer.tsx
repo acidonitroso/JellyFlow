@@ -148,6 +148,7 @@ export function UnifiedMediaViewer({
   const hlsRef = useRef<Hls | null>(null);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
   const resumeTimeRef = useRef<number>(0);
+  const lastKnownPlaybackTimeRef = useRef<number>(0);
   const forceStartZeroRef = useRef<boolean>(true);
   const bottomPeekTimerRef = useRef<number | null>(null);
   const seekingUntilRef = useRef<number>(0);
@@ -175,6 +176,7 @@ export function UnifiedMediaViewer({
       seq: visitTrackerRef.current.seq + 1,
     };
     resumeTimeRef.current = 0;
+    lastKnownPlaybackTimeRef.current = 0;
     forceStartZeroRef.current = true;
   }
   const [manualRestartSeq, setManualRestartSeq] = useState(0);
@@ -643,12 +645,17 @@ export function UnifiedMediaViewer({
     video.muted = mutedRef.current;
 
     if (resumeTimeRef.current > 0.5 && video.readyState >= 1) {
-      try {
-        video.currentTime = resumeTimeRef.current;
-      } catch {
-        // ignore if not seekable yet
+      const target = resumeTimeRef.current;
+      if (Math.abs(video.currentTime - target) > 1.2) {
+        try {
+          video.currentTime = target;
+        } catch {
+          // ignore if not seekable yet
+        }
       }
-      resumeTimeRef.current = 0;
+      if (Math.abs(video.currentTime - target) <= 1.5 || video.readyState >= 2) {
+        resumeTimeRef.current = 0;
+      }
       forceStartZeroRef.current = false;
     } else if (forceStartZeroRef.current && video.readyState >= 1) {
       if (video.currentTime > 0.25) {
@@ -697,6 +704,7 @@ export function UnifiedMediaViewer({
 
   const restartCurrentItem = useCallback(() => {
     resumeTimeRef.current = 0;
+    lastKnownPlaybackTimeRef.current = 0;
     forceStartZeroRef.current = true;
     pendingSeekRef.current = null;
     seekingUntilRef.current = 0;
@@ -786,6 +794,7 @@ export function UnifiedMediaViewer({
   // Reset per-item states cleanly when switching item
   useEffect(() => {
     resumeTimeRef.current = 0;
+    lastKnownPlaybackTimeRef.current = 0;
     forceStartZeroRef.current = true;
     pendingSeekRef.current = null;
     seekingUntilRef.current = 0;
@@ -814,12 +823,92 @@ export function UnifiedMediaViewer({
     setIsRemoteSeekArmed(false);
   }, [currentIndex, item?.id, item?.durationSec, item?.kind, item?.origin]);
 
-  // Reset runtime fallback whenever user manually picks a mode or audio track
-  useEffect(() => {
-    setFallbackState(null);
-    setTranscodeOffsetState(null);
-    setVideoError(null);
-  }, [preferredStreamMode, selectedAudioIndex]);
+  // Capture exact playback position across Direct, HLS, and Transcode MP4 (survives double-fallback or errored video elements)
+  const getExactPlaybackPosition = useCallback(() => {
+    const v = videoRef.current;
+    const liveSec =
+      v && Number.isFinite(v.currentTime) && v.currentTime > 0
+        ? effectiveEngine === 'transcode'
+          ? transcodeOffsetSec + v.currentTime
+          : v.currentTime
+        : 0;
+    return Math.max(liveSec, lastKnownPlaybackTimeRef.current, resumeTimeRef.current);
+  }, [effectiveEngine, transcodeOffsetSec]);
+
+  const prepareResumeForEngine = useCallback(
+    (targetEngine: ActiveEngine, explicitSec?: number) => {
+      const resumeSec = Math.max(
+        0,
+        typeof explicitSec === 'number' ? explicitSec : getExactPlaybackPosition()
+      );
+      lastKnownPlaybackTimeRef.current = resumeSec;
+      forceStartZeroRef.current = resumeSec < 0.5;
+      if (resumeSec >= 0.5) {
+        setCurrentTime(resumeSec);
+      }
+      if (targetEngine === 'transcode') {
+        resumeTimeRef.current = 0;
+        if (item && resumeSec >= 1) {
+          setTranscodeOffsetState({
+            itemId: item.id,
+            offsetSec: Math.floor(resumeSec),
+          });
+        } else {
+          setTranscodeOffsetState(null);
+        }
+      } else {
+        resumeTimeRef.current = resumeSec >= 0.5 ? resumeSec : 0;
+        setTranscodeOffsetState(null);
+      }
+    },
+    [getExactPlaybackPosition, item]
+  );
+
+  const handleSelectStreamMode = useCallback(
+    (nextMode: PlaybackStreamMode) => {
+      const defaultTrackIdx =
+        item?.audioTracks?.find((t) => t.isDefault)?.index ??
+        item?.audioTracks?.[0]?.index;
+      const isNonDefaultAudio =
+        typeof selectedAudioIndex === 'number' &&
+        typeof defaultTrackIdx === 'number' &&
+        selectedAudioIndex !== defaultTrackIdx;
+      const targetEngine: ActiveEngine =
+        nextMode === 'auto'
+          ? isNonDefaultAudio
+            ? 'hls'
+            : 'direct'
+          : nextMode;
+      prepareResumeForEngine(targetEngine);
+      setFallbackState(null);
+      setVideoError(null);
+      onChangePreferredStreamMode(nextMode);
+    },
+    [item?.audioTracks, selectedAudioIndex, prepareResumeForEngine, onChangePreferredStreamMode]
+  );
+
+  const handleSelectAudioTrack = useCallback(
+    (nextAudioIdx: number) => {
+      if (!item) return;
+      const defaultTrackIdx =
+        item.audioTracks?.find((t) => t.isDefault)?.index ??
+        item.audioTracks?.[0]?.index;
+      const targetEngine: ActiveEngine =
+        preferredStreamMode !== 'auto'
+          ? preferredStreamMode
+          : typeof defaultTrackIdx === 'number' && nextAudioIdx !== defaultTrackIdx
+          ? 'hls'
+          : 'direct';
+      prepareResumeForEngine(targetEngine);
+      setFallbackState(null);
+      setVideoError(null);
+      setAudioOverrides((prev) => ({
+        ...prev,
+        [item.id]: nextAudioIdx,
+      }));
+    },
+    [item, preferredStreamMode, prepareResumeForEngine]
+  );
 
   // Predictive Lookahead Preloader (preloads upcoming photo/video including shuffle target)
   useEffect(() => {
@@ -875,7 +964,7 @@ export function UnifiedMediaViewer({
     }
   }, [currentIndex, showFilmstrip, bottomDockVisible]);
 
-  // Runtime automatic fallback escalation: Direct -> HLS -> Transcode MP4
+  // Runtime automatic fallback escalation: Direct -> HLS -> Transcode MP4 (always preserving playback position)
   const triggerPlaybackFallback = useCallback(
     (reason: string) => {
       if (!item || !isJellyfinVideo) {
@@ -886,19 +975,17 @@ export function UnifiedMediaViewer({
         return;
       }
 
+      const resumeSec = getExactPlaybackPosition();
+
       if (effectiveEngine === 'direct' && resolvedStreamUrls?.hlsUrl) {
-        resumeTimeRef.current = videoRef.current?.currentTime || 0;
+        prepareResumeForEngine('hls', resumeSec);
         setFallbackState({ itemId: item.id, engine: 'hls', reason });
         setVideoError(null);
         return;
       }
 
       if (effectiveEngine !== 'transcode' && resolvedStreamUrls?.transcodeUrl) {
-        const resumeSec = videoRef.current?.currentTime || 0;
-        resumeTimeRef.current = 0;
-        if (resumeSec > 1) {
-          setTranscodeOffsetState({ itemId: item.id, offsetSec: Math.floor(resumeSec) });
-        }
+        prepareResumeForEngine('transcode', resumeSec);
         setFallbackState({ itemId: item.id, engine: 'transcode', reason });
         setVideoError(null);
         return;
@@ -909,7 +996,14 @@ export function UnifiedMediaViewer({
         'Impossibile riprodurre questo video. Verifica che FFmpeg/transcodifica sia attiva sul server Jellyfin.'
       );
     },
-    [item, isJellyfinVideo, effectiveEngine, resolvedStreamUrls]
+    [
+      item,
+      isJellyfinVideo,
+      effectiveEngine,
+      resolvedStreamUrls,
+      getExactPlaybackPosition,
+      prepareResumeForEngine,
+    ]
   );
   triggerPlaybackFallbackRef.current = triggerPlaybackFallback;
 
@@ -989,14 +1083,22 @@ export function UnifiedMediaViewer({
         hls.attachMedia(video);
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (initialStartPos <= 0.5) {
+          if (initialStartPos > 0.5) {
+            if (Math.abs(video.currentTime - initialStartPos) > 1.2) {
+              try {
+                video.currentTime = initialStartPos;
+              } catch {
+                // ignore if not seekable yet; onLoadedMetadata/safePlayVideo will retry
+              }
+            }
+          } else {
             try {
               video.currentTime = 0;
             } catch {
               // ignore if not seekable yet
             }
+            resumeTimeRef.current = 0;
           }
-          resumeTimeRef.current = 0;
           safePlayVideo(video);
         });
 
@@ -1182,6 +1284,7 @@ export function UnifiedMediaViewer({
       const nextSec = Math.max(0, Math.min(maxTarget || rawNextSec, rawNextSec));
 
       setCurrentTime(nextSec);
+      lastKnownPlaybackTimeRef.current = nextSec;
       seekingUntilRef.current = Date.now() + 750;
       if (pauseVideo) {
         if (isPlayingRef.current) {
@@ -1234,7 +1337,7 @@ export function UnifiedMediaViewer({
             ? video.seekable.end(video.seekable.length - 1)
             : 0;
         if (seekableEnd < 1) {
-          resumeTimeRef.current = nextSec;
+          prepareResumeForEngine('hls', nextSec);
           setFallbackState({
             itemId: item.id,
             engine: 'hls',
@@ -2026,6 +2129,7 @@ export function UnifiedMediaViewer({
                         <button
                           type="button"
                           onClick={() => {
+                            prepareResumeForEngine('transcode');
                             setVideoError(null);
                             setFallbackState({
                               itemId: item.id,
@@ -2065,10 +2169,13 @@ export function UnifiedMediaViewer({
                     onLoadedMetadata={(e) => {
                       const v = e.currentTarget;
                       if (resumeTimeRef.current > 0.5) {
-                        try {
-                          v.currentTime = resumeTimeRef.current;
-                        } catch {
-                          // ignore if not seekable yet
+                        const target = resumeTimeRef.current;
+                        if (Math.abs(v.currentTime - target) > 1.2) {
+                          try {
+                            v.currentTime = target;
+                          } catch {
+                            // ignore if not seekable yet
+                          }
                         }
                         if (!isPlayingRef.current) {
                           resumeTimeRef.current = 0;
@@ -2148,6 +2255,17 @@ export function UnifiedMediaViewer({
                         effectiveEngine === 'transcode'
                           ? transcodeOffsetSec + v.currentTime
                           : v.currentTime;
+                      // Do not let an initial 0:00 frame overwrite the pending resume position before seek completes
+                      if (
+                        resumeTimeRef.current > 0.5 &&
+                        Math.abs(nextTime - resumeTimeRef.current) > 2
+                      ) {
+                        return;
+                      }
+                      if (resumeTimeRef.current > 0.5) {
+                        resumeTimeRef.current = 0;
+                      }
+                      lastKnownPlaybackTimeRef.current = nextTime;
                       setCurrentTime(nextTime);
                       if (Number.isFinite(v.duration) && v.duration > 0) {
                         const reportedTotal =
@@ -2649,8 +2767,7 @@ export function UnifiedMediaViewer({
                   key={opt.id}
                   type="button"
                   onClick={() => {
-                    resumeTimeRef.current = videoRef.current?.currentTime || 0;
-                    onChangePreferredStreamMode(opt.id);
+                    handleSelectStreamMode(opt.id);
                     setShowStreamMenu(false);
                   }}
                   className={`rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
@@ -2682,12 +2799,7 @@ export function UnifiedMediaViewer({
                   id="jf-quick-audio"
                   value={activeAudioTrack?.index ?? ''}
                   onChange={(e) => {
-                    resumeTimeRef.current = videoRef.current?.currentTime || 0;
-                    const nextIdx = Number(e.target.value);
-                    setAudioOverrides((prev) => ({
-                      ...prev,
-                      [item.id]: nextIdx,
-                    }));
+                    handleSelectAudioTrack(Number(e.target.value));
                     setShowStreamMenu(false);
                   }}
                   className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"
@@ -2748,8 +2860,7 @@ export function UnifiedMediaViewer({
                         key={opt.id}
                         type="button"
                         onClick={() => {
-                          resumeTimeRef.current = videoRef.current?.currentTime || 0;
-                          onChangePreferredStreamMode(opt.id);
+                          handleSelectStreamMode(opt.id);
                         }}
                         className={`rounded-md py-1.5 text-[11px] font-medium transition-colors ${
                           preferredStreamMode === opt.id
@@ -2775,9 +2886,7 @@ export function UnifiedMediaViewer({
                       id="jf-audio-track"
                       value={activeAudioTrack?.index ?? ''}
                       onChange={(e) => {
-                        resumeTimeRef.current = videoRef.current?.currentTime || 0;
-                        const nextIdx = Number(e.target.value);
-                        setAudioOverrides((prev) => ({ ...prev, [item.id]: nextIdx }));
+                        handleSelectAudioTrack(Number(e.target.value));
                       }}
                       className="mt-1.5 w-full rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-[#2563EB] focus:outline-none"
                     >
